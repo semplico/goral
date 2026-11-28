@@ -9,7 +9,7 @@ use google_sheets4::api::{
     BatchUpdateSpreadsheetRequest, BatchUpdateSpreadsheetResponse, Request, Spreadsheet,
 };
 use google_sheets4::yup_oauth2;
-use google_sheets4::{Error as SheetsError, Result as SheetsResult, hyper};
+use google_sheets4::{Error as SheetsError, hyper};
 #[cfg(not(test))]
 use google_sheets4::{
     api::{
@@ -26,10 +26,14 @@ use crate::google::spreadsheet::tests::TestState;
 // https://support.google.com/docs/thread/181288162/whats-the-maximum-amount-of-rows-in-google-sheets?hl=en
 pub const GOOGLE_SPREADSHEET_MAXIMUM_CELLS: u32 = 10_000_000;
 pub const GOOGLE_SPREADSHEET_MAXIMUM_CHARS_PER_CELL: usize = 50_000;
-type SheetResponse<T = BatchUpdateSpreadsheetResponse> = SheetsResult<(
-    hyper::Response<http_body_util::combinators::BoxBody<hyper::body::Bytes, hyper::Error>>,
-    T,
-)>;
+// the error is boxed as `google_sheets4::Error` is large (clippy::result_large_err)
+type SheetResponse<T = BatchUpdateSpreadsheetResponse> = Result<
+    (
+        hyper::Response<http_body_util::combinators::BoxBody<hyper::body::Bytes, hyper::Error>>,
+        T,
+    ),
+    Box<SheetsError>,
+>;
 
 pub async fn get_google_auth(
     service_account_credentials_path: &str,
@@ -56,7 +60,7 @@ async fn handle_error<T>(
     result: SheetResponse<T>,
 ) -> Result<T, StorageError> {
     match result {
-        Err(e) => match e {
+        Err(e) => match *e {
             // fatal
             SheetsError::MissingAPIKey => {
                 tracing::error!("{}", e);
@@ -189,6 +193,7 @@ impl SpreadsheetAPI {
             .param("fields", "sheets.properties(sheetId,title,hidden,index,tabColorStyle,sheetType,gridProperties),sheets.developerMetadata")
             .doit()
             .await
+            .map_err(Box::new)
     }
 
     #[cfg(not(test))]
@@ -216,7 +221,8 @@ impl SpreadsheetAPI {
             .spreadsheets()
             .values_batch_get_by_data_filter(req, spreadsheet_id)
             .doit()
-            .await;
+            .await
+            .map_err(Box::new);
         tracing::trace!("{:?}", result);
         let response = handle_error(self, result).await.map_err(|e| {
             tracing::error!("{:?}", e);
@@ -264,6 +270,7 @@ impl SpreadsheetAPI {
             .batch_update(req, spreadsheet_id)
             .doit()
             .await
+            .map_err(Box::new)
     }
 
     #[cfg(test)]
@@ -474,7 +481,7 @@ pub mod tests {
             sleep(Duration::from_millis(response_duration_millis)).await;
 
             if let Some(err) = self.respond_with_error.take() {
-                return Err(err);
+                return Err(Box::new(err));
             }
             let mut sheets: Vec<GoogleSheet> = self.sheets.clone().into_values().collect();
             sheets.sort_unstable_by_key(|s| s.properties.as_ref().unwrap().index);
@@ -530,7 +537,7 @@ pub mod tests {
                 .expect("test assert: batch update must have requests");
             sleep(Duration::from_millis(self.basic_response_duration_millis)).await;
             if let Some(err) = self.respond_with_error.take() {
-                return Err(err);
+                return Err(Box::new(err));
             }
 
             for r in requests.into_iter() {
@@ -550,9 +557,9 @@ pub mod tests {
                             .as_ref()
                             .expect("assert: goral creates sheets with title");
                         if self.sheet_titles.contains(title) {
-                            return Err(Self::bad_response(format!(
+                            return Err(Box::new(Self::bad_response(format!(
                                 "sheet with title {title} already exists!"
-                            )));
+                            ))));
                         }
                         self.sheet_titles.insert(title.to_string());
                         properties.index = Some(i32::try_from(self.sheets.len()).unwrap());
@@ -596,14 +603,14 @@ pub mod tests {
                                 grid_properties.row_count =
                                     Some(row_count + (i32::try_from(rows.len()).unwrap()));
                             } else {
-                                return Err(Self::bad_response(
+                                return Err(Box::new(Self::bad_response(
                                     "cannot append cells to a non-grid sheet!".to_string(),
-                                ));
+                                )));
                             }
                         } else {
-                            return Err(Self::bad_response(format!(
+                            return Err(Box::new(Self::bad_response(format!(
                                 "sheet with id {sheet_id} not found to append cells to!"
-                            )));
+                            ))));
                         }
                     }
 
@@ -640,9 +647,9 @@ pub mod tests {
                             .expect("assert: row count is non-negative");
                         assert_eq!(rows_to_add.len(), row_count);
                         if !self.sheets.contains_key(&sheet_id) {
-                            return Err(Self::bad_response(format!(
+                            return Err(Box::new(Self::bad_response(format!(
                                 "sheet with id {sheet_id} not found to update cells!"
-                            )));
+                            ))));
                         }
                     }
 
@@ -679,9 +686,9 @@ pub mod tests {
                                 sheet.developer_metadata = Some(vec![metadata]);
                             }
                         } else {
-                            return Err(Self::bad_response(format!(
+                            return Err(Box::new(Self::bad_response(format!(
                                 "sheet with id {sheet_id} not found to create metadata for!"
-                            )));
+                            ))));
                         }
                     }
 
@@ -702,9 +709,9 @@ pub mod tests {
                         ..
                     } => {
                         if !self.sheets.contains_key(&sheet_id) {
-                            return Err(Self::bad_response(format!(
+                            return Err(Box::new(Self::bad_response(format!(
                                 "sheet with id {sheet_id} not found to add basic filter to!"
-                            )));
+                            ))));
                         }
                     }
 
@@ -728,9 +735,9 @@ pub mod tests {
                             let metadatas = sheet.developer_metadata.as_mut().unwrap();
                             metadatas[*index].metadata_value = metadata_value;
                         } else {
-                            return Err(Self::bad_response(format!(
+                            return Err(Box::new(Self::bad_response(format!(
                                 "metadata with id {metadata_id} not found!"
-                            )));
+                            ))));
                         }
                     }
 
@@ -747,9 +754,9 @@ pub mod tests {
                         ..
                     } => {
                         if !self.sheets.contains_key(&sheet_id) {
-                            return Err(Self::bad_response(format!(
+                            return Err(Box::new(Self::bad_response(format!(
                                 "sheet with id {sheet_id} not found to set data validation on!"
-                            )));
+                            ))));
                         }
                     }
 
@@ -778,9 +785,9 @@ pub mod tests {
                                 .expect("assert: goral creates grid sheets with grid_properties");
                             if let Some(row_count) = grid_properties.row_count {
                                 if start_row_index >= row_count {
-                                    return Err(Self::bad_response(format!(
+                                    return Err(Box::new(Self::bad_response(format!(
                                         "Cannot delete a row that doesn't exist. Tried to delete row index {start_row_index} but there are only {row_count} rows."
-                                    )));
+                                    ))));
                                 }
                                 if let Some(end_index) = end_index {
                                     grid_properties.row_count =
@@ -789,14 +796,14 @@ pub mod tests {
                                     grid_properties.row_count = Some(start_row_index);
                                 }
                             } else {
-                                return Err(Self::bad_response(
+                                return Err(Box::new(Self::bad_response(
                                     "cannot delete cells from a non-grid sheet!".to_string(),
-                                ));
+                                )));
                             }
                         } else {
-                            return Err(Self::bad_response(format!(
+                            return Err(Box::new(Self::bad_response(format!(
                                 "sheet with id {sheet_id} not found to delete cells from!"
-                            )));
+                            ))));
                         }
                     }
 
@@ -808,9 +815,9 @@ pub mod tests {
                         ..
                     } => {
                         if !self.delete_sheet(&sheet_id) {
-                            return Err(Self::bad_response(format!(
+                            return Err(Box::new(Self::bad_response(format!(
                                 "sheet with id {sheet_id} not found to delete!"
-                            )));
+                            ))));
                         }
                     }
 

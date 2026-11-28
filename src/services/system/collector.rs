@@ -237,7 +237,7 @@ pub(super) fn collect(
     let sysinfo_processes = sys.processes();
     let total_memory = sys.total_memory();
     let mut processes_infos = Vec::with_capacity(sysinfo_processes.len());
-    for (_, p) in sysinfo_processes.iter() {
+    for p in sysinfo_processes.values() {
         processes_infos.push(ProcessInfo::from(p, total_memory));
     }
 
