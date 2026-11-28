@@ -1,3 +1,9 @@
+* 0.1.19
+    * update dependencies
+    * bugfix: top write processes sorting
+    * update docs
+    * increase response body size for openssh changelog
+
 * 0.1.18
     * update dependencies
 

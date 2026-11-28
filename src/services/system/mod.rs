@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 
 pub const SYSTEM_SERVICE_NAME: &str = "system";
 #[cfg(target_os = "linux")]
-const MAX_BYTES_SSH_VERSIONS_OUTPUT: usize = 2_usize.pow(16); // ~65 KiB
+const MAX_BYTES_SSH_VERSIONS_OUTPUT: usize = 2_usize.pow(17); // ~65 KiB
 #[cfg(target_os = "linux")]
 const SSH_VERSIONS_URL: &str = "http://changelogs.ubuntu.com/changelogs/pool/main/o/openssh/";
 

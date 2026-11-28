@@ -8,7 +8,7 @@ Metrics scrape endpoints with Prometheus metrics. Maximum response body is set t
 ```toml
 [metrics]
 spreadsheet_id = "<spreadsheet_id>"
-[[target]]
+[[metrics.target]]
 endpoint = "<prometheus metrics endpoint1>"
 ```
 </details>
@@ -24,10 +24,10 @@ spreadsheet_id = "<spreadsheet_id>"
 # scrape_interval_secs = 10
 # scrape_timeout_ms = 3000
 # autotruncate_at_usage_percent = 20
-[[target]]
+[[metrics.target]]
 endpoint = "<prometheus metrics endpoint1>"
 name = "app1"
-[[target]]
+[[metrics.target]]
 endpoint = "<prometheus metrics endpoint2>"
 name = "app2"
 ```
