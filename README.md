@@ -16,7 +16,7 @@ Goral is a lean observability daemon developed with the following idea in mind: 
 
 So Goral provides the following features being deployed next to your app(s):
 * [Periodic healthchecks](https://semplico.github.io/goral/healthcheck.html) (aka [liveness probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/))
-* [Metrics collection](https://semplico.github.io/goral/metrics.html) (fully compatible with Prometheus to be easily replaced with more advanced stack as your project grows)
+* [Metrics collection](https://semplico.github.io/goral/metrics.html) (fully compatible with Prometheus to be easily replaced with more advanced stack as your project grows, also parses [Nginx stub response](https://nginx.org/en/docs/http/ngx_http_stub_status_module.html))
 * [Logs](https://semplico.github.io/goral/logs.html) collection (importing logs from stdout/stderr of the target process)
 * [System telemetry](https://semplico.github.io/goral/system.html) (CPU, Memory, Free/Busy storage space, ssh access log etc)
 * A general key-value appendable log storage (see [the user case](https://semplico.github.io/goral/kv-log.html))

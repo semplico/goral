@@ -97,7 +97,7 @@ impl GeneralService {
         let result = messenger
             .send_by_level(
                 &self.messenger_config,
-                &format!("*{host_id}*: {}", &notification.message),
+                &format!("*{host_id}*: {}", notification.message),
                 notification.level,
             )
             .await;

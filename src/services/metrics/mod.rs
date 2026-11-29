@@ -145,70 +145,205 @@ impl MetricsService {
         values
     }
 
+    /// Parse nginx stub_status output into Datarows.
+    ///
+    /// Expected format (ngx_http_stub_status_module):
+    /// ```text
+    /// Active connections: 2
+    /// server accepts handled requests
+    ///  4847 4847 6843
+    /// Reading: 0 Writing: 1 Waiting: 1
+    /// ```
+    fn parse_nginx_stub_status(
+        output: &str,
+        scrape_time: DateTime<Utc>,
+        identifier: Option<String>,
+    ) -> StdResult<Vec<Datarow>, String> {
+        let lines: Vec<&str> = output
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        if lines.len() < 4 {
+            return Err(format!(
+                "nginx stub_status: expected at least 4 non-empty lines, got {}",
+                lines.len()
+            ));
+        }
+
+        // Active connections: <n>
+        let active = lines[0]
+            .strip_prefix("Active connections:")
+            .ok_or_else(|| {
+                format!(
+                    "nginx stub_status: first line should start with 'Active connections:', got {:?}",
+                    lines[0]
+                )
+            })?
+            .trim()
+            .parse::<f64>()
+            .map_err(|e| format!("nginx stub_status: bad active connections: {e}"))?;
+
+        // Header line
+        if !lines[1].contains("accepts")
+            || !lines[1].contains("handled")
+            || !lines[1].contains("requests")
+        {
+            return Err(format!(
+                "nginx stub_status: second line should contain 'accepts handled requests', got {:?}",
+                lines[1]
+            ));
+        }
+
+        // <accepts> <handled> <requests>
+        let counters: Vec<f64> = lines[2]
+            .split_whitespace()
+            .map(|s| {
+                s.parse::<f64>()
+                    .map_err(|e| format!("nginx stub_status: bad counter value `{s}`: {e}"))
+            })
+            .collect::<StdResult<Vec<_>, _>>()?;
+        if counters.len() != 3 {
+            return Err(format!(
+                "nginx stub_status: expected 3 counters (accepts handled requests), got {}",
+                counters.len()
+            ));
+        }
+        let (accepts, handled, requests) = (counters[0], counters[1], counters[2]);
+
+        // Reading: <n> Writing: <n> Waiting: <n>
+        let rest = lines[3];
+        let parse_named = |label: &str| -> StdResult<f64, String> {
+            let after = rest
+                .split(label)
+                .nth(1)
+                .ok_or_else(|| format!("nginx stub_status: missing `{label}` in {:?}", rest))?
+                .trim_start();
+            let num = after
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| format!("nginx stub_status: no value after `{label}`"))?;
+            num.parse::<f64>()
+                .map_err(|e| format!("nginx stub_status: bad {label} value `{num}`: {e}"))
+        };
+        let reading = parse_named("Reading:")?;
+        let writing = parse_named("Writing:")?;
+        let waiting = parse_named("Waiting:")?;
+
+        let ts = scrape_time.naive_utc();
+        let prefix = identifier.as_deref();
+
+        // Names aligned with common nginx_exporter / Prometheus conventions.
+        let metrics: [(&str, f64); 7] = [
+            ("nginx_connections_active", active),
+            ("nginx_connections_accepted", accepts),
+            ("nginx_connections_handled", handled),
+            ("nginx_http_requests_total", requests),
+            ("nginx_connections_reading", reading),
+            ("nginx_connections_writing", writing),
+            ("nginx_connections_waiting", waiting),
+        ];
+
+        let rows = metrics
+            .into_iter()
+            .map(|(name, value)| {
+                let log_name = if let Some(p) = prefix {
+                    format!("{p}/{name}")
+                } else {
+                    name.to_string()
+                };
+                Datarow::new(
+                    log_name,
+                    ts,
+                    vec![(name.to_string(), Datavalue::Number(value))],
+                )
+            })
+            .collect();
+
+        Ok(rows)
+    }
+
     fn parse_scrape_output(
         output: String,
         scrape_time: DateTime<Utc>,
         identifier: Option<String>,
     ) -> StdResult<Vec<Datarow>, String> {
+        // Fast path: nginx stub_status
+        let trimmed = output.trim_start();
+        if trimmed.starts_with("Active connections:") {
+            return Self::parse_nginx_stub_status(&output, scrape_time, identifier);
+        }
+
         let lines: Vec<_> = output.lines().map(|s| Ok(s.to_string())).collect();
-        let Scrape { docs, samples } =
-            prometheus_parse::Scrape::parse_at(lines.into_iter(), scrape_time)
-                .map_err(|e| e.to_string())?;
-        let mut map = HashMap::with_capacity(samples.len());
+        match prometheus_parse::Scrape::parse_at(lines.into_iter(), scrape_time) {
+            Ok(Scrape { docs, samples }) => {
+                let mut map = HashMap::with_capacity(samples.len());
 
-        // see https://prometheus.io/docs/practices/histograms/#count-and-sum-of-observations
-        // and https://prometheus.io/docs/concepts/metric_types/#summary
-        // group all samples by their base metrics,
-        // labels and timestamps to produce separate rows
-        samples.into_iter().for_each(|s| {
-            let name = if docs.contains_key(&s.metric) {
-                &s.metric
-            } else if let Some((metric_basename, _)) = s.metric.rsplit_once("_count") {
-                if docs.contains_key(metric_basename) {
-                    metric_basename
-                } else {
-                    &s.metric
-                }
-            } else if let Some((metric_basename, _)) = s.metric.rsplit_once("_sum") {
-                if docs.contains_key(metric_basename) {
-                    metric_basename
-                } else {
-                    &s.metric
-                }
-            } else {
-                panic!(
-                    "assert: metric should either have some base metric or be a metric on its own"
-                );
-            };
-            let mut kv: Vec<&str> = s
-                .labels
-                .iter()
-                .flat_map(|(k, v)| [k.as_str(), v.as_str()])
-                .collect();
-            kv.sort_unstable();
-            let key = kv.join("");
-            map.entry((name.to_string(), key, s.timestamp))
-                .or_insert(vec![])
-                .push(s);
-        });
+                // see https://prometheus.io/docs/practices/histograms/#count-and-sum-of-observations
+                // and https://prometheus.io/docs/concepts/metric_types/#summary
+                // group all samples by their base metrics,
+                // labels and timestamps to produce separate rows
+                samples.into_iter().for_each(|s| {
+                    let name = if docs.contains_key(&s.metric) {
+                        &s.metric
+                    } else if let Some((metric_basename, _)) = s.metric.rsplit_once("_count") {
+                        if docs.contains_key(metric_basename) {
+                            metric_basename
+                        } else {
+                            &s.metric
+                        }
+                    } else if let Some((metric_basename, _)) = s.metric.rsplit_once("_sum") {
+                        if docs.contains_key(metric_basename) {
+                            metric_basename
+                        } else {
+                            &s.metric
+                        }
+                    } else {
+                        panic!(
+                            "assert: metric should either have some base metric or be a metric on its own"
+                        );
+                    };
+                    let mut kv: Vec<&str> = s
+                        .labels
+                        .iter()
+                        .flat_map(|(k, v)| [k.as_str(), v.as_str()])
+                        .collect();
+                    kv.sort_unstable();
+                    let key = kv.join("");
+                    map.entry((name.to_string(), key, s.timestamp))
+                        .or_insert(vec![])
+                        .push(s);
+                });
 
-        // Label keys are fixed in each scrape output
-        // see https://prometheus.io/docs/instrumenting/writing_clientlibs/#labels
-        // and https://github.com/prometheus/client_java/issues/696
-        Ok(map
-            .into_iter()
-            .map(|((metric_name, _, timestamp), samples)| {
-                let values = Self::samples_to_datavalues(samples);
-                let log_name = if let Some(prefix) = identifier.as_ref() {
-                    // Prmotheus metric name cannot contain `/` so we use it as a delimiter
-                    // see https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels
-                    format!("{prefix}/{metric_name}")
-                } else {
-                    metric_name
-                };
-                Datarow::new(log_name, timestamp.naive_utc(), values)
-            })
-            .collect())
+                // Label keys are fixed in each scrape output
+                // see https://prometheus.io/docs/instrumenting/writing_clientlibs/#labels
+                // and https://github.com/prometheus/client_java/issues/696
+                Ok(map
+                    .into_iter()
+                    .map(|((metric_name, _, timestamp), samples)| {
+                        let values = Self::samples_to_datavalues(samples);
+                        let log_name = if let Some(prefix) = identifier.as_ref() {
+                            // Prometheus metric name cannot contain `/` so we use it as a delimiter
+                            // see https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels
+                            format!("{prefix}/{metric_name}")
+                        } else {
+                            metric_name
+                        };
+                        Datarow::new(log_name, timestamp.naive_utc(), values)
+                    })
+                    .collect())
+            }
+            Err(prom_err) => {
+                // Fallback if the first-line heuristic missed
+                match Self::parse_nginx_stub_status(&output, scrape_time, identifier) {
+                    Ok(rows) => Ok(rows),
+                    Err(nginx_err) => Err(format!(
+                        "failed to parse as Prometheus metrics ({prom_err}) and as nginx stub_status ({nginx_err})"
+                    )),
+                }
+            }
+        }
     }
 
     async fn make_timed_scrape(
@@ -370,6 +505,116 @@ impl Service for MetricsService {
 mod tests {
     use super::*;
     use crate::http::tests::run_test_server;
+    use chrono::TimeZone;
+
+    const NGINX_STUB: &str = r#"Active connections: 2
+server accepts handled requests
+ 4847 4847 6843
+Reading: 0 Writing: 1 Waiting: 1
+"#;
+
+    #[test]
+    fn parse_nginx_stub_status_ok() {
+        let t = Utc.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap();
+        let rows = MetricsService::parse_nginx_stub_status(NGINX_STUB, t, None).unwrap();
+        assert_eq!(rows.len(), 7);
+
+        let by_name: HashMap<_, _> = rows.iter().map(|r| (r.log_name().as_str(), r)).collect();
+
+        let num = |row: &Datarow, key: &str| match row.data.iter().find(|(k, _)| k == key) {
+            Some((_, Datavalue::Number(v))) => *v,
+            other => panic!("expected Number for {key}, got {other:?}"),
+        };
+
+        assert_eq!(
+            num(
+                by_name["nginx_connections_active"],
+                "nginx_connections_active"
+            ),
+            2.0
+        );
+        assert_eq!(
+            num(
+                by_name["nginx_connections_accepted"],
+                "nginx_connections_accepted"
+            ),
+            4847.0
+        );
+        assert_eq!(
+            num(
+                by_name["nginx_connections_handled"],
+                "nginx_connections_handled"
+            ),
+            4847.0
+        );
+        assert_eq!(
+            num(
+                by_name["nginx_http_requests_total"],
+                "nginx_http_requests_total"
+            ),
+            6843.0
+        );
+        assert_eq!(
+            num(
+                by_name["nginx_connections_reading"],
+                "nginx_connections_reading"
+            ),
+            0.0
+        );
+        assert_eq!(
+            num(
+                by_name["nginx_connections_writing"],
+                "nginx_connections_writing"
+            ),
+            1.0
+        );
+        assert_eq!(
+            num(
+                by_name["nginx_connections_waiting"],
+                "nginx_connections_waiting"
+            ),
+            1.0
+        );
+    }
+
+    #[test]
+    fn parse_nginx_stub_status_with_identifier() {
+        let t = Utc.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap();
+        let rows = MetricsService::parse_nginx_stub_status(NGINX_STUB, t, Some("web1".to_string()))
+            .unwrap();
+        assert!(rows.iter().all(|r| r.log_name().starts_with("web1/")));
+        assert_eq!(rows[0].log_name(), "web1/nginx_connections_active");
+    }
+
+    #[test]
+    fn parse_scrape_output_nginx_via_heuristic() {
+        let t = Utc.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap();
+        let rows = MetricsService::parse_scrape_output(NGINX_STUB.to_string(), t, None).unwrap();
+        assert_eq!(rows.len(), 7);
+    }
+
+    #[test]
+    fn parse_nginx_stub_status_rejects_garbage() {
+        let t = Utc::now();
+        let err = MetricsService::parse_nginx_stub_status("not nginx", t, None).unwrap_err();
+        // Short / non-stub bodies fail either on line count or on the Active connections prefix.
+        assert!(
+            err.contains("Active connections") || err.contains("expected at least 4"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parse_nginx_stub_status_rejects_wrong_counter_count() {
+        let t = Utc::now();
+        let bad = r#"Active connections: 1
+server accepts handled requests
+ 10 20
+Reading: 0 Writing: 0 Waiting: 0
+"#;
+        let err = MetricsService::parse_nginx_stub_status(bad, t, None).unwrap_err();
+        assert!(err.contains("expected 3 counters"), "{err}");
+    }
 
     #[tokio::test]
     async fn single_metrics_scrape() {

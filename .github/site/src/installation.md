@@ -11,9 +11,9 @@ curl --proto '=https' --tlsv1.2 -sSf https://semplico.github.io/goral/download.s
 </summary>
 
 ```sh
-wget https://github.com/semplico/goral/releases/download/0.1.18/goral-0.1.18-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf goral-0.1.18-x86_64-unknown-linux-gnu.tar.gz
-cd goral-0.1.18-x86_64-unknown-linux-gnu/
+wget https://github.com/semplico/goral/releases/download/0.1.19/goral-0.1.19-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf goral-0.1.19-x86_64-unknown-linux-gnu.tar.gz
+cd goral-0.1.19-x86_64-unknown-linux-gnu/
 shasum -a 256 -c sha256_checksum.txt 
 ```
 </details>
@@ -64,7 +64,7 @@ messenger.specific.token = "xoxb-123-456-XXXXXX"
 messenger.specific.channel = "XXXXXXXX"
 messenger.url = "https://slack.com/api/chat.postMessage"
 autotruncate_at_usage_percent = 90
-[[target]]
+[[metrics.target]]
 endpoint = "http://127.0.0.1:8080/metrics"
 name = "backend"
 
