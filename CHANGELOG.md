@@ -1,3 +1,10 @@
+* 0.1.19
+    * update dependencies
+    * bugfix: top write processes sorting
+    * update docs
+    * increase response body size for openssh changelog
+    * Nginx stub endpoint metrics collection
+
 * 0.1.18
     * update dependencies
 

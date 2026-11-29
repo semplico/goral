@@ -63,7 +63,8 @@ messenger.url = "https://slack.com/api/chat.postMessage"
 1) [Create a bot](https://core.telegram.org/bots/features#creating-a-new-bot)
 2) Create a private group for notifications to be sent to
 3) Add your bot to the group
-4) Obtain a `chat_id` following the [accepted answer](https://stackoverflow.com/questions/33858927/how-to-obtain-the-chat-id-of-a-private-telegram-channel)
+4) Limit your bot permissions to minimal (send messages only)
+5) Obtain a `chat_id` with `curl https://api.telegram.org/bot<BOT TOKEN>/getUpdates | jq`
 </details>
 
 Example configuration:

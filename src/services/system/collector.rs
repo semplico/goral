@@ -105,7 +105,7 @@ fn top_disk_read_process(processes: &mut [ProcessInfo]) -> &ProcessInfo {
 }
 
 fn top_disk_write_process(processes: &mut [ProcessInfo]) -> &ProcessInfo {
-    processes.sort_unstable_by_key(|p| p.disk_read);
+    processes.sort_unstable_by_key(|p| p.disk_write);
     processes
         .last()
         .expect("assert: processes list should contain at least one process")
@@ -192,8 +192,7 @@ fn process_to_values(process: &ProcessInfo, users: &Users) -> Vec<(String, Datav
 }
 
 pub(super) fn initialize() -> System {
-    sysinfo::set_open_files_limit(0);
-    let mut sys = System::new();
+    let mut sys = System::new().expect("assert: system information is supported on this OS");
     sys.refresh_memory();
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys
@@ -212,13 +211,13 @@ pub struct SystemInfo {
 pub fn system_info() -> SystemInfo {
     let sys = initialize();
     SystemInfo {
-        name: System::name(),
-        long_os_version: System::long_os_version(),
-        kernel_version: System::kernel_version(),
-        host_name: System::host_name(),
+        name: System::name().ok(),
+        long_os_version: System::long_os_version().ok(),
+        kernel_version: System::kernel_version().ok(),
+        host_name: System::host_name().ok(),
         total_memory: sys.total_memory(),
         cpu_arch: System::cpu_arch(),
-        boot_time: System::boot_time(),
+        boot_time: System::boot_time().expect("assert: system boot time is available"),
     }
 }
 
@@ -233,16 +232,18 @@ pub(super) fn collect(
     sys.refresh_all();
     thread::sleep(Duration::from_secs(1));
     sys.refresh_all();
-    let users = Users::new_with_refreshed_list();
+    let users =
+        Users::new_with_refreshed_list().map_err(|e| format!("failed to get users list: {e}"))?;
     let sysinfo_processes = sys.processes();
     let total_memory = sys.total_memory();
     let mut processes_infos = Vec::with_capacity(sysinfo_processes.len());
-    for (_, p) in sysinfo_processes.iter() {
+    for p in sysinfo_processes.values() {
         processes_infos.push(ProcessInfo::from(p, total_memory));
     }
 
     let boot_time = DateTime::from_timestamp(
         System::boot_time()
+            .map_err(|e| format!("failed to get boot time: {e}"))?
             .try_into()
             .expect("assert: it is possible to build datetime from system boot time"),
         0,
@@ -281,7 +282,7 @@ pub(super) fn collect(
         (
             format!("cpu{i}"),
             // SAFE casting percentage from f32 to f64
-            Datavalue::HeatmapPercent(f64::from(c.cpu_usage())),
+            Datavalue::HeatmapPercent(f64::from(c.usage())),
         )
     });
 
@@ -347,10 +348,12 @@ pub(super) fn collect(
         }
     }
 
-    let networks = Networks::new_with_refreshed_list();
+    let networks = Networks::new_with_refreshed_list()
+        .map_err(|e| format!("failed to get network interfaces: {e}"))?;
     let network_values: Vec<(String, Datavalue)> = networks
-        .into_iter()
+        .iter()
         .flat_map(|(interface_name, data)| {
+            let interface_name = interface_name.to_string_lossy();
             [
                 (
                     format!("{interface_name}_total_received"),
@@ -422,7 +425,15 @@ fn disk_stat(
     messenger: &Sender,
 ) -> Vec<Datarow> {
     let mut datarows = Vec::with_capacity(mounts.len());
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disks = match sysinfo::Disks::new_with_refreshed_list() {
+        Ok(disks) => disks,
+        Err(e) => {
+            let message = format!("failed to collect disk statistics: `{e}`");
+            tracing::warn!("{}", message);
+            messenger.send_nonblock(Notification::new(message, Level::WARN));
+            return datarows;
+        }
+    };
     let mut mounts_stat: std::collections::HashMap<String, (u64, u64)> = disks
         .iter()
         .map(|d| {
