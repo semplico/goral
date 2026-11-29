@@ -1,6 +1,8 @@
 # Metrics
 
 Metrics scrape endpoints with Prometheus metrics. Maximum response body is set to 65536 bytes.
+[Nginx stub response](https://nginx.org/en/docs/http/ngx_http_stub_status_module.html) parsing is also 
+supported out of the box.
 
 <details open>
   <summary>Basic configuration</summary>
@@ -10,6 +12,8 @@ Metrics scrape endpoints with Prometheus metrics. Maximum response body is set t
 spreadsheet_id = "<spreadsheet_id>"
 [[metrics.target]]
 endpoint = "<prometheus metrics endpoint1>"
+[[metrics.target]]
+endpoint = "<nginx stub endpoint>"
 ```
 </details>
 
