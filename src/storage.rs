@@ -64,13 +64,18 @@ impl AppendableLog {
         // it means it was deleted between updates
         // we need to mark it for re-creation
         for (id, previous_table) in self.tables.iter_mut() {
-            if fetched_tables.contains_key(id)
-                || previous_table.to_be_deleted()
-                || previous_table.to_be_created()
-            {
+            if fetched_tables.contains_key(id) {
                 continue;
             }
-            previous_table.plan_to_recreate();
+            if previous_table.to_be_deleted() {
+                // the deletion has been applied despite the returned error
+                previous_table.discard_in_flight();
+            } else {
+                previous_table.restore_in_flight();
+            }
+            if !previous_table.to_be_created() {
+                previous_table.plan_to_recreate();
+            }
         }
 
         for t in fetched_tables.into_values() {
@@ -96,6 +101,7 @@ impl AppendableLog {
         .await
     }
 
+    // a caller is responsible for retries so rows aren't kept after a failed append
     pub async fn append_no_retry(&mut self) -> Result<(), StorageError> {
         self.core_append(None).await?;
         Ok(())
@@ -166,7 +172,18 @@ impl AppendableLog {
             // would require cloning all sheets at every retry attempt
             self.timed_fetch_tables(retry_limit).await?
         } else {
-            self.fetch_tables().await?
+            match self.fetch_tables().await {
+                Ok(tables) => tables,
+                Err(e) => {
+                    // a caller gets the error and retries with the same rows,
+                    // rules are planned by goral itself
+                    self.tables
+                        .values_mut()
+                        .filter(|t| t.name() != RULES_LOG_NAME)
+                        .for_each(|t| t.discard_pending());
+                    return Err(e);
+                }
+            }
         };
 
         self.update_tables(tables);
@@ -175,9 +192,16 @@ impl AppendableLog {
 
         self.plan_cleanup();
 
-        self.storage
+        if let Err(e) = self
+            .storage
             .execute_plan(&self.spreadsheet_id, &mut self.tables)
-            .await?;
+            .await
+        {
+            for t in self.tables.values_mut() {
+                t.post_failure(retry_limit.is_some());
+            }
+            return Err(e);
+        }
 
         let mut ids_to_delete = vec![];
         for t in self.tables.values_mut() {
@@ -276,6 +300,10 @@ impl AppendableLog {
                     .tables
                     .get_mut(&usage.id)
                     .expect("assert: table is loaded for an existing sheet");
+                if table.to_be_created() {
+                    // there is nothing to clean up yet
+                    continue;
+                }
                 if cells <= cells_to_delete_for_log {
                     // remove the whole sheet
                     table.plan_to_delete();
@@ -287,10 +315,7 @@ impl AppendableLog {
                         .min(cells_to_delete_for_log / usage.used_columns + 1)
                         .try_into()
                         .expect("assert: rows_to_delete fits into u32");
-                    let start_index = 1;
-                    let end_index = start_index + rows_to_delete;
-                    // delete first `rows` rows
-                    table.plan_to_truncate(start_index, end_index);
+                    table.plan_to_truncate(rows_to_delete);
                     cells_to_delete_for_log = 0;
                 }
             }
@@ -385,6 +410,7 @@ struct TableUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::google::MAX_APPEND_ATTEMPTS;
     use crate::google::datavalue::{Datarow, Datavalue};
     use crate::google::sheet::tests::mock_ordinary_google_sheet;
     use crate::google::spreadsheet::{SpreadsheetAPI, tests::TestState};
@@ -985,6 +1011,176 @@ mod tests {
             assert_eq!(all_sheets.len(), 3, "old `log_name1` with was deleted");
         } // a scope to drop senders
         messages.await.unwrap();
+    }
+
+    // limit is 0.01% of 10 000 000 cells - 1000 cells or 500 rows of two columns
+    fn log_with_small_limit() -> AppendableLog {
+        let (tx, _) = mpsc::channel(1);
+        let tx = Sender::new(tx, GENERAL_SERVICE_NAME);
+        let sheets_api = SpreadsheetAPI::new(tx.clone(), TestState::new(vec![], None, None));
+        let storage = Arc::new(Storage::new(TEST_HOST_ID.to_string(), sheets_api));
+        AppendableLog::new(
+            storage,
+            "spreadsheet1".to_string(),
+            GENERAL_SERVICE_NAME.to_string(),
+            None,
+            0.01,
+        )
+    }
+
+    fn plan_rows(log: &mut AppendableLog, key: &str, count: usize) {
+        let timestamp = NaiveDate::from_ymd_opt(2023, 10, 19)
+            .expect("test assert: static date")
+            .and_hms_opt(0, 0, 0)
+            .expect("test assert: static time");
+        for _ in 0..count {
+            log.plan_to_append(&mut Datarow::new(
+                "log_name1".to_string(),
+                timestamp,
+                vec![(key.to_string(), Datavalue::Size(400_u64))],
+            ));
+        }
+    }
+
+    async fn fetched_tables(log: &AppendableLog) -> Vec<Table> {
+        log.storage
+            .tables_for_service(&log.spreadsheet_id, GENERAL_SERVICE_NAME)
+            .await
+            .unwrap()
+    }
+
+    async fn append_rows(log: &mut AppendableLog, count: usize) -> Table {
+        plan_rows(log, "key11", count);
+        log.append().await.unwrap();
+        let mut tables = fetched_tables(log).await;
+        assert_eq!(tables.len(), 1);
+        tables.remove(0)
+    }
+
+    #[tokio::test]
+    async fn rows_are_neither_lost_nor_duplicated_after_failure() {
+        for applied in [false, true] {
+            let mut log = log_with_small_limit();
+
+            // failure at creation
+            plan_rows(&mut log, "key11", 5);
+            log.storage.fail_next_update(applied).await;
+            assert!(log.append().await.is_err());
+            assert!(log.new_rows() > 0, "rows are pending to be confirmed");
+            let table = append_rows(&mut log, 1).await;
+            assert_eq!(table.rows_count(), 7, "applied: {applied}");
+            assert_eq!(table.used_rows(), 7, "applied: {applied}");
+            assert_eq!(log.new_rows(), 0);
+
+            // failure at appending to the existing table
+            plan_rows(&mut log, "key11", 5);
+            log.storage.fail_next_update(applied).await;
+            assert!(log.append().await.is_err());
+            let table = append_rows(&mut log, 1).await;
+            assert_eq!(table.rows_count(), 13, "applied: {applied}");
+            assert_eq!(table.used_rows(), 13, "applied: {applied}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rows_are_not_kept_without_retry() {
+        for applied in [false, true] {
+            let mut log = log_with_small_limit();
+            plan_rows(&mut log, "key11", 5);
+            log.storage.fail_next_update(applied).await;
+            assert!(log.append_no_retry().await.is_err());
+            assert_eq!(log.new_rows(), 0);
+            let table = append_rows(&mut log, 1).await;
+            assert_eq!(table.rows_count(), if applied { 7 } else { 2 });
+        }
+    }
+
+    #[tokio::test]
+    async fn rows_are_not_kept_without_retry_if_fetch_fails() {
+        let (tx, _) = mpsc::channel(1);
+        let tx = Sender::new(tx, GENERAL_SERVICE_NAME);
+        let error = TestState::bad_response("failed fetch".to_string());
+        let sheets_api = SpreadsheetAPI::new(tx, TestState::new(vec![], Some(error), None));
+        let mut log = AppendableLog::new(
+            Arc::new(Storage::new(TEST_HOST_ID.to_string(), sheets_api)),
+            "spreadsheet1".to_string(),
+            GENERAL_SERVICE_NAME.to_string(),
+            None,
+            100.0,
+        );
+        plan_rows(&mut log, "key11", 5);
+        assert!(log.append_no_retry().await.is_err());
+        assert_eq!(log.new_rows(), 0);
+
+        // a client retries the same rows
+        plan_rows(&mut log, "key11", 5);
+        log.append_no_retry().await.unwrap();
+        let tables = fetched_tables(&log).await;
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].rows_count(), 6, "header and five rows");
+    }
+
+    #[tokio::test]
+    async fn rows_are_dropped_after_maximum_attempts() {
+        let mut log = log_with_small_limit();
+        plan_rows(&mut log, "key11", 5);
+        for _ in 0..MAX_APPEND_ATTEMPTS {
+            assert_eq!(log.new_rows(), 6);
+            log.storage.fail_next_update(false).await;
+            assert!(log.append().await.is_err());
+        }
+        assert_eq!(log.new_rows(), 0);
+        let table = append_rows(&mut log, 1).await;
+        assert_eq!(table.rows_count(), 2, "header and one row");
+    }
+
+    #[tokio::test]
+    async fn table_is_recreated_after_unconfirmed_deletion() {
+        let mut log = log_with_small_limit();
+        append_rows(&mut log, 200).await;
+        // the table with another key pushes the usage above the limit
+        // so the old one is to be deleted
+        plan_rows(&mut log, "key12", 600);
+        log.storage.fail_next_update(true).await;
+        assert!(log.append().await.is_err());
+        assert_eq!(fetched_tables(&log).await.len(), 1);
+
+        plan_rows(&mut log, "key11", 1);
+        log.append().await.unwrap();
+        let mut rows: Vec<_> = fetched_tables(&log)
+            .await
+            .iter()
+            .map(|t| t.rows_count())
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], 2, "header and one row");
+    }
+
+    #[tokio::test]
+    async fn truncation_with_more_pending_rows_than_existing() {
+        let mut log = log_with_small_limit();
+        let table = append_rows(&mut log, 5).await;
+        assert_eq!(table.rows_count(), 6);
+
+        // 606 rows are above the limit but only 6 of them exist at the moment
+        // of truncation: the header and one row are kept, 4 rows are deleted
+        let table = append_rows(&mut log, 600).await;
+        assert_eq!(table.rows_count(), 602);
+        assert_eq!(table.used_rows(), 602);
+
+        // the rest is truncated at the next append
+        let table = append_rows(&mut log, 1).await;
+        assert!(table.rows_count() < 500);
+        assert_eq!(table.used_rows(), table.rows_count());
+    }
+
+    #[tokio::test]
+    async fn new_table_above_limit_is_not_truncated() {
+        let mut log = log_with_small_limit();
+        let table = append_rows(&mut log, 600).await;
+        assert_eq!(table.rows_count(), 601);
+        assert_eq!(table.used_rows(), 601);
     }
 
     #[tokio::test]

@@ -280,7 +280,20 @@ impl SpreadsheetAPI {
         spreadsheet_id: &str,
     ) -> SheetResponse {
         let mut state = self.state.lock().await;
+        if let Some(applied) = state.fail_next_update.take() {
+            if applied {
+                state.update(req, spreadsheet_id).await?;
+            }
+            return Err(Box::new(TestState::bad_response(
+                "failed update".to_string(),
+            )));
+        }
         state.update(req, spreadsheet_id).await
+    }
+
+    #[cfg(test)]
+    pub async fn fail_next_update(&self, applied: bool) {
+        self.state.lock().await.fail_next_update = Some(applied);
     }
 
     #[cfg(test)]
@@ -385,6 +398,7 @@ pub mod tests {
         sheet_titles: HashSet<String>,
         metadata: HashMap<i32, (TableId, usize)>,
         respond_with_error: Option<SheetsError>,
+        pub fail_next_update: Option<bool>,
         basic_response_duration_millis: u64,
         basic_response_duration_millis_for_second_request: u64,
     }
@@ -454,6 +468,7 @@ pub mod tests {
                 sheet_titles,
                 metadata: HashMap::new(),
                 respond_with_error,
+                fail_next_update: None,
                 basic_response_duration_millis: basic_response_duration_millis.unwrap_or(200),
                 basic_response_duration_millis_for_second_request:
                     basic_response_duration_millis_for_second_request.unwrap_or(200),
@@ -788,6 +803,16 @@ pub mod tests {
                                     return Err(Box::new(Self::bad_response(format!(
                                         "Cannot delete a row that doesn't exist. Tried to delete row index {start_row_index} but there are only {row_count} rows."
                                     ))));
+                                }
+                                let frozen_row_count =
+                                    grid_properties.frozen_row_count.unwrap_or(0);
+                                if start_row_index <= frozen_row_count
+                                    && end_index.is_none_or(|end_index| end_index >= row_count)
+                                {
+                                    return Err(Box::new(Self::bad_response(
+                                        "Sorry, it is not possible to delete all non-frozen rows."
+                                            .to_string(),
+                                    )));
                                 }
                                 if let Some(end_index) = end_index {
                                     grid_properties.row_count =
