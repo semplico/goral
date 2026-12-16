@@ -1,6 +1,6 @@
 [package]
 name = "goral"
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 author = "Maksim Ryndin"
 license = "Apache-2.0"
