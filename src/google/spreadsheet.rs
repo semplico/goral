@@ -138,7 +138,7 @@ impl SpreadsheetAPI {
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
                 .build(
                     hyper_rustls::HttpsConnectorBuilder::new()
-                        .with_native_roots()
+                        .with_provider_and_native_roots(crate::http::crypto_provider())
                         .expect("assert: can build sheets client with native root certs")
                         .https_only()
                         .enable_http1()

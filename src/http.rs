@@ -35,6 +35,12 @@ pub type HyperConnector = HttpsConnector<hyper_util::client::legacy::connect::Ht
 pub type Body = http_body_util::combinators::BoxBody<hyper::body::Bytes, hyper::Error>;
 pub type HttpsClient = hyper_util::client::legacy::Client<HyperConnector, Body>;
 
+/// The only crypto provider enabled for all dependencies (see `aws-lc-rs` features in Cargo.toml):
+/// `rustls` cannot choose a default one if several providers are enabled
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 /// Http(s) client for purposes of services
 pub struct HttpClient {
     pub client: HttpsClient,
@@ -55,7 +61,7 @@ impl HttpClient {
             .pool_idle_timeout(Some(pool_idle_timeout))
             .build(
                 hyper_rustls::HttpsConnectorBuilder::new()
-                    .with_native_roots()
+                    .with_provider_and_native_roots(crypto_provider())
                     .expect("assert: can build http client with native root certs")
                     .https_or_http()
                     .enable_http1()
@@ -73,7 +79,7 @@ impl HttpClient {
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
                 .build(
                     hyper_rustls::HttpsConnectorBuilder::new()
-                        .with_native_roots()
+                        .with_provider_and_native_roots(crypto_provider())
                         .expect("assert: can build http client with native root certs")
                         .https_only()
                         .enable_http1()
