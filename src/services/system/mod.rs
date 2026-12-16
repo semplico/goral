@@ -24,15 +24,15 @@ use tokio::task::JoinHandle;
 
 pub const SYSTEM_SERVICE_NAME: &str = "system";
 #[cfg(target_os = "linux")]
-const MAX_BYTES_SSH_VERSIONS_OUTPUT: usize = 2_usize.pow(17); // ~65 KiB
+const MAX_BYTES_SSH_VERSIONS_OUTPUT: usize = 2_usize.pow(16); // 64 KiB
 #[cfg(target_os = "linux")]
-const SSH_VERSIONS_URL: &str = "http://changelogs.ubuntu.com/changelogs/pool/main/o/openssh/";
+const LAUNCHPAD_API_URL: &str = "https://api.launchpad.net/1.0/ubuntu";
 
 #[cfg(target_os = "linux")]
-async fn ssh_versions() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let url = SSH_VERSIONS_URL
-        .parse()
-        .expect("assert: ssh versions url is correct");
+// Only the security pocket of the installed Ubuntu release is requested as other sources
+// include versions which are not available for the system (other releases, proposed updates)
+async fn ssh_versions(codename: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let url = format!("{LAUNCHPAD_API_URL}/+archive/primary?ws.op=getPublishedSources&source_name=openssh&exact_match=true&status=Published&pocket=Security&distro_series={LAUNCHPAD_API_URL}/{codename}").parse()?;
     let client =
         crate::http::HttpClient::lousy(MAX_BYTES_SSH_VERSIONS_OUTPUT, true, Duration::from_secs(2));
     let res = client.get_text(url).await?;
@@ -42,7 +42,10 @@ async fn ssh_versions() -> Result<String, Box<dyn std::error::Error + Send + Syn
 enum SystemInfoRequest {
     Telemetry(DateTime<Utc>),
     #[cfg(target_os = "linux")]
-    SshNeedUpdate(String, oneshot::Sender<Result<bool, String>>),
+    SshNeedUpdate(
+        String,
+        oneshot::Sender<Result<Option<ssh::OutdatedSsh>, String>>,
+    ),
     #[cfg(target_os = "linux")]
     OSName(oneshot::Sender<Option<String>>),
     #[cfg(target_os = "linux")]
@@ -102,8 +105,8 @@ impl SystemService {
         while let Some(request) = request_rx.blocking_recv() {
             match request {
                 #[cfg(target_os = "linux")]
-                SystemInfoRequest::SshNeedUpdate(changelog, reply_to) => {
-                    let response = ssh::check_ssh_needs_update(&changelog);
+                SystemInfoRequest::SshNeedUpdate(published_versions, reply_to) => {
+                    let response = ssh::check_ssh_needs_update(&published_versions);
                     if reply_to.send(response).is_err() {
                         if is_shutdown.load(Ordering::Relaxed) {
                             tracing::info!("exiting system info scraping thread");
@@ -208,7 +211,16 @@ impl SystemService {
         loop {
             tokio::select! {
                 _ = ssh_interval.tick() => {
-                    let source = match ssh_versions().await {
+                    let codename = match ssh::ubuntu_codename() {
+                        Ok(codename) => codename,
+                        Err(e) => {
+                            let msg = format!("error checking ssh version `{e}`");
+                            tracing::error!("{}", msg);
+                            messenger.error(msg).await;
+                            continue;
+                        }
+                    };
+                    let source = match ssh_versions(&codename).await {
                         Ok(source) => source,
                         Err(e) => {
                             let msg = format!("error sending ssh versions request `{e}`");
@@ -228,12 +240,12 @@ impl SystemService {
                         send_notification.fatal(msg).await;
                     }
                     match rx.await {
-                        Ok(Ok(true)) => {
-                            let msg = format!("openssh patch version is [outdated]({SSH_VERSIONS_URL}), update with `sudo apt update && sudo apt install openssh-server`, you may also need to update packages repository sources");
+                        Ok(Ok(Some(ssh::OutdatedSsh { installed, published }))) => {
+                            let msg = format!("openssh version `{installed}` is [outdated](https://launchpad.net/ubuntu/{codename}/+source/openssh), the latest security update is `{published}`, update with `sudo apt update && sudo apt install openssh-server`, you may also need to update packages repository sources");
                             tracing::warn!("{}", msg);
                             messenger.warn(msg).await;
                         },
-                        Ok(Ok(false)) => continue,
+                        Ok(Ok(None)) => continue,
 
                         Ok(Err(message)) => {
                             let msg = format!("error fetching ssh version update `{message}`");
