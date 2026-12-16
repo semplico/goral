@@ -1,6 +1,6 @@
 [package]
 name = "goral"
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 author = "Maksim Ryndin"
 license = "Apache-2.0"
@@ -40,6 +40,7 @@ lazy_static = { version = "1.5", default-features = false}
 prometheus-parse = { version = "0.2.5", default-features = false}
 prost = { version = "0.14", default-features = false}
 regex = { version = "1", default-features = false, features = ["std", "unicode"] } # use the same version as current crates
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"]} # using the same version as google-sheets4, the crypto provider should be the same for all dependencies
 serde = { version = "^1.0", default-features = false}
 serde_derive = { version = "^1.0", default-features = false}
 serde_json = { version = "^1.0", default-features = false}
@@ -52,7 +53,7 @@ tonic-prost = { version = "0.14", default-features = false}
 tracing = { version = "0.1", default-features = false}
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "env-filter", "ansi"] }
 url = { version = "2", default-features = false, features = ["serde"] }
-yup-oauth2 = { version = "12.1.2", features = ["service-account", "hyper-rustls"] }
+yup-oauth2 = { version = "12.1.2", default-features = false, features = ["service-account", "hyper-rustls", "aws-lc-rs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 logwatcher2 = { git = "https://github.com/semplico/logwatcher2.git", rev="9124084dedf7cca548a7be01f0195b876683749a" }

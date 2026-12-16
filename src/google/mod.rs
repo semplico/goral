@@ -31,6 +31,11 @@ use std::time::Duration;
 pub const DEFAULT_FONT: &str = "Verdana";
 pub const DEFAULT_FONT_TEXT: &str = "Courier New";
 
+// After this number of consecutive failures the rows are dropped
+// so that a batch which is always rejected neither blocks a service
+// nor accumulates in memory
+pub const MAX_APPEND_ATTEMPTS: u8 = 3;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Cleanup {
     Truncate(u32, u32),
@@ -42,11 +47,13 @@ pub type TableId = i32;
 pub struct Table {
     columns: Vec<String>,
     id: TableId,
-    used_rows: u32,            // actually used rows, even empty ones
-    used_columns: u32,         // actually used rows, even empty ones
-    rows_count: u32,           // rows count by goral service without rows_to_add
-    rows_to_add: Vec<RowData>, // rows to be added
-    rows_to_add_temp: u32,     // count of rows to be added after successful execution
+    used_rows: u32,               // actually used rows, even empty ones
+    used_columns: u32,            // actually used rows, even empty ones
+    rows_count: u32,              // rows count by goral service without rows_to_add
+    rows_to_add: Vec<RowData>,    // rows to be added (without a header, see `header_row`)
+    rows_in_flight: Vec<RowData>, // rows sent to Google without a confirmed result
+    failed_attempts: u8,          // consecutive failures to append
+    rows_to_add_temp: u32,        // count of rows to be added after successful execution
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     host: String,
@@ -85,10 +92,6 @@ impl Table {
     ) -> Self {
         let timestamp = Utc::now();
         let columns = datarow.columns();
-        let header_values: Vec<CellData> = columns
-            .iter()
-            .map(|c| Header::new(c.clone()).into())
-            .collect();
         let sheet_id = datarow.sheet_id();
         let title =
             prepare_sheet_title(host_id, service, datarow.log_name(), &timestamp, &sheet_id);
@@ -99,9 +102,9 @@ impl Table {
             used_rows: 0,
             used_columns: 0,
             rows_count: 0,
-            rows_to_add: vec![RowData {
-                values: Some(header_values),
-            }],
+            rows_to_add: vec![],
+            rows_in_flight: vec![],
+            failed_attempts: 0,
             rows_to_add_temp: 0,
             created_at: timestamp,
             updated_at: timestamp,
@@ -115,19 +118,20 @@ impl Table {
         }
     }
 
-    pub fn plan_to_recreate(&mut self) {
+    fn header_row(&self) -> RowData {
         let header_values: Vec<CellData> = self
             .columns
             .iter()
             .map(|c| Header::new(c.clone()).into())
             .collect();
-        self.rows_to_add.insert(
-            0,
-            RowData {
-                values: Some(header_values),
-            },
-        );
+        RowData {
+            values: Some(header_values),
+        }
+    }
+
+    pub fn plan_to_recreate(&mut self) {
         self.to_create = true;
+        self.to_cleanup = None;
         self.used_rows = 0;
         self.used_columns = 0;
         self.rows_count = 0;
@@ -137,8 +141,16 @@ impl Table {
         self.to_cleanup = Some(Cleanup::Delete);
     }
 
-    pub fn plan_to_truncate(&mut self, start_index: u32, end_index: u32) {
-        self.to_cleanup = Some(Cleanup::Truncate(start_index, end_index));
+    // Plans deletion of the oldest rows.
+    // Truncation is executed before pending rows are appended and Google forbids
+    // deleting all non-frozen rows, so only already existing rows are considered
+    // and the header with at least one row are always kept.
+    pub fn plan_to_truncate(&mut self, rows_to_delete: u32) {
+        let deletable_rows = self.used_rows.min(self.rows_count).saturating_sub(2);
+        let rows_to_delete = rows_to_delete.min(deletable_rows);
+        if rows_to_delete > 0 {
+            self.to_cleanup = Some(Cleanup::Truncate(1, 1 + rows_to_delete));
+        }
     }
 
     // returns a potential row to be inserted
@@ -150,16 +162,62 @@ impl Table {
 
     // after successful execution
     pub fn post_execution(&mut self) {
+        if self.rows_to_add_temp > 0 {
+            self.to_create = false; // the table has been created
+        }
         self.rows_count += self.rows_to_add_temp;
         self.rows_to_add_temp = 0; // the new rows have been appended
-        self.to_create = false; // the table has been created
+        self.rows_in_flight.clear();
+        self.failed_attempts = 0;
         self.to_cleanup = None; // the table has been cleaned up
         assert!(self.rows_to_add.is_empty());
     }
 
+    // after failed execution
+    pub fn post_failure(&mut self, keep_rows: bool) {
+        self.rows_to_add_temp = 0;
+        if self.rows_in_flight.is_empty() {
+            return;
+        }
+        self.failed_attempts += 1;
+        // example rules are planned anew before every append
+        if !keep_rows || self.name == RULES_LOG_NAME {
+            self.discard_in_flight();
+        } else if self.failed_attempts >= MAX_APPEND_ATTEMPTS {
+            tracing::error!(
+                "{} rows for `{}` are dropped after {} failed attempts to append",
+                self.rows_in_flight.len(),
+                self.title,
+                self.failed_attempts
+            );
+            self.discard_in_flight();
+        }
+    }
+
+    pub fn discard_in_flight(&mut self) {
+        self.rows_in_flight.clear();
+        self.failed_attempts = 0;
+    }
+
+    // drop all rows which haven't been appended
+    pub fn discard_pending(&mut self) {
+        self.rows_to_add.clear();
+        self.discard_in_flight();
+    }
+
+    // return rows of a failed append back to be added before the newer ones
+    pub fn restore_in_flight(&mut self) {
+        let mut rows = std::mem::take(&mut self.rows_in_flight);
+        rows.append(&mut self.rows_to_add);
+        self.rows_to_add = rows;
+    }
+
+    // including a header row for a table to be created.
+    // A table without data isn't created as Google requires at least one non-frozen row
     pub fn rows_to_add_count(&self) -> u32 {
-        self.rows_to_add
-            .len()
+        let data_rows = self.rows_in_flight.len() + self.rows_to_add.len();
+        let header_rows = usize::from(self.to_create && data_rows > 0);
+        (header_rows + data_rows)
             .try_into()
             .expect("assert: rows to add count fits u32")
     }
@@ -238,13 +296,23 @@ impl Table {
     pub fn api_requests(&mut self) -> Vec<Request> {
         // take out accumulated rows
         self.rows_to_add_temp = self.rows_to_add_count();
-        let rows_to_add = std::mem::take(&mut self.rows_to_add);
+        let mut rows_to_add = std::mem::take(&mut self.rows_to_add);
 
         if self.name == RULES_LOG_NAME && !self.to_create {
             // we don't append for existing rules table
             // but it is important to collect rules with `plan_to_append`
             // in case the rules table is deleted to recreate it
             return vec![];
+        }
+
+        if self.to_create && rows_to_add.is_empty() {
+            return vec![];
+        }
+
+        // keep a copy in case of a failure
+        self.rows_in_flight = rows_to_add.clone();
+        if self.to_create {
+            rows_to_add.insert(0, self.header_row());
         }
 
         if let Some(Cleanup::Delete) = self.to_cleanup {
@@ -271,6 +339,10 @@ impl Table {
             .try_into()
             .expect("assert: new rows count fits i32");
         let mut total_rows_count = rows_count + new_rows_count;
+        let mut existing_rows_count: i32 = self
+            .used_rows
+            .try_into()
+            .expect("assert: used rows count fits i32");
 
         if let Some(Cleanup::Truncate(start_index, end_index)) = self.to_cleanup {
             let start_index: i32 = start_index
@@ -282,6 +354,7 @@ impl Table {
 
             let rows_to_remove_count = end_index - start_index;
             total_rows_count -= rows_to_remove_count;
+            existing_rows_count -= rows_to_remove_count;
 
             requests.push(Request {
                 delete_dimension: Some(DeleteDimensionRequest {
@@ -486,14 +559,17 @@ impl Table {
             ..Default::default()
         });
 
-        if self.name != RULES_LOG_NAME && self.used_rows > self.rows_count {
+        // Appended rows fill empty rows first, so only the remaining empty rows are deleted.
+        // At least one non-frozen row should be kept.
+        let rows_to_keep = total_rows_count.max(2);
+        if self.name != RULES_LOG_NAME && !self.to_create && existing_rows_count > rows_to_keep {
             // Delete empty rows after
             requests.push(Request {
                 delete_dimension: Some(DeleteDimensionRequest {
                     range: Some(DimensionRange {
                         sheet_id: Some(self.id),
                         dimension: Some("ROWS".to_string()),
-                        start_index: Some(total_rows_count),
+                        start_index: Some(rows_to_keep),
                         end_index: None,
                     }),
                 }),
@@ -509,7 +585,17 @@ impl AddAssign for Table {
     // merging with another table (new version)
     fn add_assign(&mut self, mut other: Self) {
         assert!(self == &other, "assert: tables to merge are the same");
+        // `updated_at` is unique for every append and is saved in the same atomic batch with rows.
+        // So if it is fetched back, then the append has been applied despite the returned error
+        // (e.g. connection was lost) and sending the rows again would duplicate them.
+        // If the table was to be deleted but is still fetched, the batch hasn't been applied.
+        if !self.to_be_deleted() && self.updated_at == other.updated_at {
+            self.discard_in_flight();
+        } else {
+            self.restore_in_flight();
+        }
         other.rows_to_add = std::mem::take(&mut self.rows_to_add);
+        other.failed_attempts = self.failed_attempts;
         *self = other;
     }
 }
@@ -614,6 +700,8 @@ impl TryFrom<GoogleSheet> for Table {
                 .expect("assert: column count fits u32"),
             rows_count,
             rows_to_add: vec![],
+            rows_in_flight: vec![],
+            failed_attempts: 0,
             rows_to_add_temp: 0,
             created_at,
             updated_at,
@@ -667,6 +755,10 @@ impl Storage {
         tables: &mut HashMap<TableId, Table>,
     ) -> Result<(), StorageError> {
         let requests: Vec<Request> = tables.values_mut().flat_map(|t| t.api_requests()).collect();
+        if requests.is_empty() {
+            // Google rejects empty batches
+            return Ok(());
+        }
 
         self.google.crud_sheets(spreadsheet_id, requests).await?;
         Ok(())
@@ -699,6 +791,12 @@ impl Storage {
     pub async fn delete_table(&self, table_id: TableId) {
         self.google.delete_sheet(table_id).await;
     }
+
+    // `applied` - whether the update is applied despite the returned error
+    #[cfg(test)]
+    pub async fn fail_next_update(&self, applied: bool) {
+        self.google.fail_next_update(applied).await;
+    }
 }
 
 #[derive(Debug)]
@@ -720,5 +818,108 @@ impl fmt::Display for StorageError {
             ),
             Retriable(e) | NonRetriable(e) => write!(f, "Google API: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use datavalue::{Datarow, Datavalue};
+
+    fn datarow() -> Datarow {
+        Datarow::new(
+            "log_name1".to_string(),
+            NaiveDate::from_ymd_opt(2023, 10, 19)
+                .expect("test assert: static date")
+                .and_hms_opt(0, 0, 0)
+                .expect("test assert: static time"),
+            vec![("key11".to_string(), Datavalue::Size(400_u64))],
+        )
+    }
+
+    fn existing_table(used_rows: u32, rows_count: u32, new_rows: u32) -> Table {
+        let mut row = datarow();
+        row.calculate_sheet_id("host", "service");
+        let mut table = Table::plan_to_create("host", "service", (0.0, 0.0, 0.0), &row);
+        table.to_create = false;
+        table.rows_to_add.clear();
+        table.used_rows = used_rows;
+        table.used_columns = 2;
+        table.rows_count = rows_count;
+        for _ in 0..new_rows {
+            table.plan_to_append(row.clone());
+        }
+        table
+    }
+
+    fn deleted_ranges(table: &mut Table) -> Vec<(Option<i32>, Option<i32>)> {
+        table
+            .api_requests()
+            .into_iter()
+            .filter_map(|r| r.delete_dimension.and_then(|d| d.range))
+            .map(|r| (r.start_index, r.end_index))
+            .collect()
+    }
+
+    #[test]
+    fn header_is_kept_after_failed_creation() {
+        fn created_rows(table: &mut Table) -> Vec<RowData> {
+            table
+                .api_requests()
+                .into_iter()
+                .find_map(|r| r.update_cells.and_then(|u| u.rows))
+                .expect("test assert: table is created with rows")
+        }
+        let mut row = datarow();
+        row.calculate_sheet_id("host", "service");
+        let mut table = Table::plan_to_create("host", "service", (0.0, 0.0, 0.0), &row);
+        assert!(table.api_requests().is_empty(), "no data - no table");
+        table.post_execution();
+        assert!(table.to_be_created());
+
+        assert_eq!(table.plan_to_append(row.clone()), 2);
+        let first = created_rows(&mut table);
+        table.post_failure(true);
+        assert_eq!(table.plan_to_append(row), 3);
+        table.restore_in_flight();
+        let second = created_rows(&mut table);
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 3);
+        assert_eq!(format!("{:?}", second[..2].to_vec()), format!("{first:?}"));
+    }
+
+    #[test]
+    fn empty_rows_filled_by_append_are_not_deleted() {
+        assert!(deleted_ranges(&mut existing_table(11, 10, 2)).is_empty());
+        assert!(deleted_ranges(&mut existing_table(12, 10, 2)).is_empty());
+    }
+
+    #[test]
+    fn surplus_empty_rows_are_deleted() {
+        assert_eq!(
+            deleted_ranges(&mut existing_table(20, 10, 2)),
+            vec![(Some(12), None)]
+        );
+        // one non-frozen row is kept even if there is no data
+        assert_eq!(
+            deleted_ranges(&mut existing_table(20, 1, 0)),
+            vec![(Some(2), None)]
+        );
+    }
+
+    #[test]
+    fn truncation_keeps_header_and_one_row() {
+        let mut table = existing_table(20, 10, 2);
+        table.plan_to_truncate(100);
+        assert_eq!(
+            deleted_ranges(&mut table),
+            vec![(Some(1), Some(9)), (Some(4), None)]
+        );
+
+        let mut table = existing_table(2, 2, 10);
+        table.plan_to_truncate(5);
+        assert!(!table.to_be_cleaned());
+        assert!(deleted_ranges(&mut table).is_empty());
     }
 }

@@ -1,3 +1,11 @@
+* 0.1.20
+    * bugfix of the truncation algorithm for sheets with few existing rows
+    * bugfix: KV rows are not duplicated by a client retry if fetching sheets fails
+    * bugfix: rows and headers of new sheets are not lost if an append fails
+    * bugfix: false positives of outdated openssh. Versions are fetched from `https://api.launchpad.net` instead of `http://changelogs.ubuntu.com` (update firewall rules if outgoing connections are restricted)
+    * update dependencies
+    * switch TLS crypto provider from `ring` to `aws-lc-rs`
+
 * 0.1.19
     * update dependencies
     * bugfix: top write processes sorting

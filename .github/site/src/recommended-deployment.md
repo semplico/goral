@@ -44,9 +44,9 @@ A hardened version (recommended)
 # goral: host and healthcheck observability daemon (Rust). Sandbox derived from reading its source:
 #   - writes NO files (state goes to Google Sheets, logs to stdout) -> the whole filesystem can be read-only, no StateDirectory;
 #   - reads /proc (sysinfo: cpu, memory, network, processes) -> ProcSubset=all, and ProtectProc=default only if it must see all processes;
-#   - runs "ssh -V" and "hwe-support-status" and optional user-defined command probes -> execve must stay allowed;
+#   - runs "ssh -V", "dpkg --compare-versions" and "hwe-support-status" and optional user-defined command probes -> execve must stay allowed;
 #   - reads /var/log/auth.log (optional, group adm) for the SSH access log;
-#   - connects out: HTTPS to Google (Sheets + OAuth2) and the chat messenger, HTTP to changelogs.ubuntu.com, probe targets;
+#   - connects out: HTTPS to Google (Sheets + OAuth2) and the chat messenger, HTTPS to api.launchpad.net (openssh updates check), probe targets;
 #   - listens on NO port, unless goral_kv_port is set: then ONLY that TCP port may be bound (SocketBindAllow/SocketBindDeny).
 #
 # Reference: systemd.exec(5), systemd.resource-control(5)

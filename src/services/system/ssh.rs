@@ -260,30 +260,57 @@ fn parse(line: &str) -> Option<Datarow> {
     })
 }
 
-// Ubuntu
-fn get_latest_ssh_version_and_patch<'a, 'b>(
-    changelog: &'a str,
-    current_version: &'b str,
-    current_patch: &'b str,
-) -> Option<(&'a str, &'a str)> {
-    lazy_static! {
-        static ref RE: Regex = Regex::new(r#"href="openssh_(\d+\.\d+p\d+)-([^/]+)/""#)
-            .expect("assert: ssh versions changelog regex is properly constructed");
-    }
+fn parse_codename(os_release: &str) -> Option<&str> {
+    os_release
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("VERSION_CODENAME="))
+        .map(|codename| codename.trim_matches('"'))
+        .filter(|codename| !codename.is_empty())
+}
 
-    RE.captures_iter(changelog)
-        .map(|c| {
-            let (_, [v, p]) = c.extract();
-            (v, p)
-        })
-        .skip_while(|(v, p)| *v != current_version && *p != current_patch)
-        .reduce(|(_, latest_patch), (v, p)| {
-            if v == current_version {
-                (v, p)
-            } else {
-                (v, latest_patch)
-            }
-        })
+pub(super) fn ubuntu_codename() -> Result<String, String> {
+    let os_release = std::fs::read_to_string("/etc/os-release")
+        .map_err(|e| format!("failed to read /etc/os-release with error {e}"))?;
+    parse_codename(&os_release)
+        .map(|codename| codename.to_string())
+        .ok_or_else(|| "failed to find a release codename in /etc/os-release".to_string())
+}
+
+// Launchpad response on published sources, the version is returned without an epoch
+// as it is absent in the ssh version command output.
+// `None` if there were no security updates for the release yet
+fn parse_published_version(response: &str) -> Result<Option<String>, String> {
+    let response: serde_json::Value = serde_json::from_str(response)
+        .map_err(|e| format!("failed to parse published ssh versions with error {e}"))?;
+    let entries = response
+        .get("entries")
+        .and_then(|entries| entries.as_array())
+        .ok_or_else(|| "published ssh versions response has no entries".to_string())?;
+    let Some(entry) = entries.first() else {
+        return Ok(None);
+    };
+    let version = entry
+        .get("source_package_version")
+        .and_then(|version| version.as_str())
+        .ok_or_else(|| "published ssh versions response has no package version".to_string())?;
+    let version = version.split_once(':').map_or(version, |(_, v)| v);
+    Ok(Some(version.to_string()))
+}
+
+// Debian versions have their own ordering rules, e.g. 3ubuntu3 < 3ubuntu3.9 < 3ubuntu3.10
+fn is_older(installed: &str, published: &str) -> Result<bool, String> {
+    let output = Command::new("dpkg")
+        .args(["--compare-versions", installed, "lt", published])
+        .output()
+        .map_err(|e| format!("failed to execute dpkg command with error {e}"))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "failed to compare versions {installed} and {published}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )),
+    }
 }
 
 fn get_system_ssh_version_and_patch() -> Result<String, String> {
@@ -312,13 +339,26 @@ fn parse_ssh_version_and_patch(command_output: &str) -> Option<(&str, &str)> {
     })
 }
 
-pub(super) fn check_ssh_needs_update(changelog: &str) -> Result<bool, String> {
+#[derive(Debug, PartialEq)]
+pub(super) struct OutdatedSsh {
+    pub(super) installed: String,
+    pub(super) published: String,
+}
+
+pub(super) fn check_ssh_needs_update(
+    published_versions: &str,
+) -> Result<Option<OutdatedSsh>, String> {
     let output = get_system_ssh_version_and_patch()?;
     let (version, patch) = parse_ssh_version_and_patch(&output)
         .ok_or_else(|| "failed to parse ssh version command output".to_string())?;
-    let (_, latest_patch) = get_latest_ssh_version_and_patch(changelog, version, patch)
-        .ok_or_else(|| "failed to parse ssh changelog".to_string())?;
-    Ok(latest_patch != patch)
+    let installed = format!("{version}-{patch}");
+    let Some(published) = parse_published_version(published_versions)? else {
+        return Ok(None);
+    };
+    Ok(is_older(&installed, &published)?.then_some(OutdatedSsh {
+        installed,
+        published,
+    }))
 }
 
 const MONTHS: [&str; 12] = [
@@ -636,18 +676,63 @@ mod tests {
     }
 
     #[test]
-    fn ssh_versions_response_parse() {
-        let response = r#"""
-        href="openssh_8.7p1-4/"
-        href="openssh_8.9p1-3ubuntu0.3/"
-        href="openssh_8.9p1-3ubuntu0.10/"
-        href="openssh_9.0p1-1ubuntu8.4/"
-        
-        """#;
+    fn published_version_parse() {
+        let response = r#"{"start": 0, "total_size": 1, "entries": [{"display_name": "openssh 1:10.2p1-2ubuntu3.8 in resolute", "source_package_name": "openssh", "source_package_version": "1:10.2p1-2ubuntu3.8", "status": "Published", "pocket": "Security"}]}"#;
         assert_eq!(
-            Some(("9.0p1", "3ubuntu0.10")),
-            get_latest_ssh_version_and_patch(response, "8.9p1", "3ubuntu0.3")
+            Ok(Some("10.2p1-2ubuntu3.8".to_string())),
+            parse_published_version(response)
         );
+        assert_eq!(
+            Ok(None),
+            parse_published_version(r#"{"start": 0, "total_size": 0, "entries": []}"#)
+        );
+        assert!(parse_published_version("{}").is_err());
+        assert!(parse_published_version("<html></html>").is_err());
+    }
+
+    #[test]
+    fn codename_parse() {
+        assert_eq!(
+            Some("noble"),
+            parse_codename("NAME=\"Ubuntu\"\nVERSION_CODENAME=noble\nID=ubuntu")
+        );
+        assert_eq!(
+            Some("resolute"),
+            parse_codename("VERSION_CODENAME=\"resolute\"")
+        );
+        assert_eq!(None, parse_codename("UBUNTU_CODENAME=noble"));
+        assert_eq!(None, parse_codename("VERSION_CODENAME="));
+    }
+
+    #[test]
+    fn versions_comparison() {
+        if Command::new("dpkg").arg("--version").output().is_err() {
+            println!("dpkg is not installed, skipping");
+            return;
+        }
+        for (installed, published, expected) in [
+            ("10.2p1-2ubuntu3.8", "10.2p1-2ubuntu3.8", false),
+            ("10.2p1-2ubuntu3.8", "10.2p1-2ubuntu3", false),
+            ("10.2p1-2ubuntu3.9", "10.2p1-2ubuntu3.8", false),
+            ("10.2p1-2ubuntu3", "10.2p1-2ubuntu3.8", true),
+            ("10.2p1-2ubuntu3.9", "10.2p1-2ubuntu3.10", true),
+        ] {
+            assert_eq!(
+                Ok(expected),
+                is_older(installed, published),
+                "{installed} < {published}"
+            );
+        }
+    }
+
+    // requires network and Ubuntu with the latest security updates
+    #[tokio::test]
+    #[ignore]
+    async fn up_to_date_system_is_not_reported() {
+        let codename = ubuntu_codename().unwrap();
+        let published = super::super::ssh_versions(&codename).await.unwrap();
+        assert!(parse_published_version(&published).unwrap().is_some());
+        assert_eq!(Ok(None), check_ssh_needs_update(&published));
     }
 
     #[test]
