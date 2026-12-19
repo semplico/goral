@@ -1,10 +1,10 @@
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use futures::future::try_join_all;
 use goral::configuration::{APP_NAME, Configuration};
 use goral::google::{SpreadsheetAPI, Storage, get_google_auth};
 use goral::storage::AppendableLog;
 use goral::{
-    Shared, collect_messengers, collect_services, setup_general_messenger_channel, welcome,
+    Shared, check, collect_messengers, collect_services, setup_general_messenger_channel, welcome,
 };
 use std::fmt::Debug;
 use std::panic;
@@ -44,7 +44,39 @@ pub async fn sigterm() -> tokio::io::Result<()> {
 /// https://github.com/semplico/goral#goral
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
-struct Args {
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    // set if there is no subcommand
+    #[command(flatten)]
+    daemon: Option<DaemonArgs>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Check the configuration without starting Goral. Exits with a non-zero code if there are errors
+    Check(CheckArgs),
+}
+
+#[derive(Args, Debug)]
+struct CheckArgs {
+    /// Path to TOML configuration file. Environment variables starting with `GORAL__`
+    /// overwrite config values in the same way as for the running Goral.
+    #[arg(short, long)]
+    config: PathBuf,
+    /// Host identifier to check (optional)
+    #[arg(short, long)]
+    id: Option<String>,
+    /// Also log in to Google and check that configured spreadsheets can be read.
+    /// Nothing is written to spreadsheets or sent to messengers.
+    #[arg(long)]
+    online: bool,
+}
+
+// not a doc comment as it would replace the description of the program
+#[derive(Args, Debug)]
+struct DaemonArgs {
     /// Path to TOML configuration file. Environment variables starting with `GORAL_`
     /// (e.g. `GORAL__GENERAL__LOG_LEVEL`)
     /// overwrite config values.
@@ -64,14 +96,8 @@ struct Args {
     json: bool,
 }
 
-async fn start() -> Result<(), String> {
-    let args = Args::parse();
-
-    let config = Configuration::new(&args.config.display().to_string()).map_err(|e|
-        format!(
-            "Incorrect configuration (can be potentially overridden by environment variables starting with `GORAL__`): {e}"
-        )
-    )?;
+async fn start(args: DaemonArgs) -> Result<(), String> {
+    let config = Configuration::load(&args.config.display().to_string())?;
 
     let level = LevelFilter::from_level(config.general.log_level);
     let filter = EnvFilter::new("")
@@ -214,9 +240,53 @@ async fn main() -> Result<(), String> {
             println!("Unexpected error happened: {panic_info}");
         }
     }));
-    start().await?;
+    let cli = Cli::parse();
+    match (cli.command, cli.daemon) {
+        (Some(Command::Check(args)), _) => {
+            let config = args.config.display().to_string();
+            let report = check::run(&config, args.id.as_deref(), args.online).await;
+            print!("{report}");
+            std::process::exit(report.has_errors().into());
+        }
+        (None, Some(args)) => start(args).await?,
+        (None, None) => unreachable!("assert: clap requires arguments without a subcommand"),
+    }
     // in case we collect logs from stdin - there is no way to cancel the underlying blocking thread
     // so after the shutdown (which ensures proper termination) we exit the whole process
     // main body function is enclosed with braces to run destructors as the `exit` aborts immediately
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_arguments() {
+        let cli = Cli::try_parse_from(["goral", "-c", "c.toml", "--id", "host", "--json"]).unwrap();
+        assert!(cli.command.is_none());
+        let args = cli.daemon.unwrap();
+        assert_eq!(args.config, PathBuf::from("c.toml"));
+        assert_eq!(args.id, "host");
+        assert!(args.json);
+
+        assert!(Cli::try_parse_from(["goral"]).is_err());
+        assert!(Cli::try_parse_from(["goral", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["goral", "-c", "c.toml"]).is_err());
+        assert!(Cli::try_parse_from(["goral", "--id", "host"]).is_err());
+    }
+
+    #[test]
+    fn check_arguments() {
+        let cli = Cli::try_parse_from(["goral", "check", "-c", "c.toml"]).unwrap();
+        let Some(Command::Check(args)) = cli.command else {
+            panic!("check subcommand is expected")
+        };
+        assert_eq!(args.config, PathBuf::from("c.toml"));
+        assert_eq!(args.id, None);
+        assert!(!args.online);
+
+        assert!(Cli::try_parse_from(["goral", "check"]).is_err());
+        assert!(Cli::try_parse_from(["goral", "-c", "c.toml", "check"]).is_err());
+    }
 }

@@ -609,10 +609,12 @@ dependencies = [
 
 [[package]]
 name = "goral"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "config",

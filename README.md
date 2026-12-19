@@ -8,6 +8,8 @@ A lean observability toolkit. Easy-to-use and compatible with industry standards
 curl --proto '=https' --tlsv1.2 -sSf https://semplico.github.io/goral/download.sh | sh
 ```
 
+Check your configuration before running with [`goral check`](https://semplico.github.io/goral/installation.html#check-the-configuration).
+
 Also check out [setup](https://semplico.github.io/goral/setup.html) and [recommended deployment](https://semplico.github.io/goral/recommended-deployment.html).
 
 ## Overview

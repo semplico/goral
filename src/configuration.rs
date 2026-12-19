@@ -132,6 +132,15 @@ impl Configuration {
         Ok(deserialized)
     }
 
+    /// The same as `new` but with an error message for a user
+    pub fn load(config_path: &str) -> Result<Self, String> {
+        Self::new(config_path).map_err(|e| {
+            format!(
+                "Incorrect configuration (can be potentially overridden by environment variables starting with `GORAL__`): {e}"
+            )
+        })
+    }
+
     pub fn check_truncation_limits(&self) -> Result<(), String> {
         let mut limits: HashMap<String, f32> = HashMap::new();
 

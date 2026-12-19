@@ -10,6 +10,8 @@ To use Goral you need to have a Google account and obtain a service account:
 
 Steps 5-6 can be repeated for each [service](./services.md) (it is recommended to have separate spreadsheets for usability and separation of concerns).
 
+After [installation](./installation.md#check-the-configuration) you can verify the access to the spreadsheets with `goral check -c config.toml --online`.
+
 *Note*: you can also install Google Sheets app for your phone to have an access to the data.
 
 Notifications are sent to messengers with three levels:

@@ -723,6 +723,15 @@ impl PartialEq for Table {
 }
 impl Eq for Table {}
 
+pub fn validate_host_id(host_id: &str) -> Result<(), String> {
+    if host_id.chars().count() > HOST_ID_CHARS_LIMIT {
+        return Err(format!(
+            "host id should be no more than {HOST_ID_CHARS_LIMIT} characters"
+        ));
+    }
+    Ok(())
+}
+
 pub struct Storage {
     google: SpreadsheetAPI,
     host_id: String,
@@ -730,10 +739,9 @@ pub struct Storage {
 
 impl Storage {
     pub fn new(host_id: String, google: SpreadsheetAPI) -> Self {
-        assert!(
-            host_id.chars().count() <= HOST_ID_CHARS_LIMIT,
-            "host id should be no more than {HOST_ID_CHARS_LIMIT} characters"
-        );
+        if let Err(e) = validate_host_id(&host_id) {
+            panic!("{e}");
+        }
         Self { host_id, google }
     }
 
