@@ -164,8 +164,16 @@ WantedBy=multi-user.target
 *Note*: `User=myuser` will limit `top_open_files` for [System](./system.md) to processes only under `myuser`. So if you monitor open file descriptors of some process, make sure to run both it and Goral under the same user.
 
 4. Create a service account file (e.g. at `/etc/goral_service_account.json`) and a config file `/etc/goral.toml`
-5. Enable for restart after boot `sudo systemctl enable goral`
-6. Start the service `sudo systemctl start goral`
+5. [Check the configuration](./installation.md#check-the-configuration) under the same user which runs Goral, so that file permissions are checked as well
+```sh
+sudo -u myuser /usr/local/bin/goral check -c /etc/goral.toml --id myhost --online
+```
+If the service has `GORAL__` environment variables, provide them to the command too. For the hardened version the files are not readable by the Goral user and `/run/credentials/...` exists only while the service is running, so run the check as root with the original paths:
+```sh
+sudo GORAL__GENERAL__SERVICE_ACCOUNT_CREDENTIALS_PATH={{ goral_config_dir }}/service_account.json {{ goral_binary }} check -c {{ goral_config_dir }}/goral.toml --id {{ goral_host_id }} --online
+```
+6. Enable for restart after boot `sudo systemctl enable goral`
+7. Start the service `sudo systemctl start goral`
 
 Then to check errors in Goral's log (if any error is reported via a messenger):
 

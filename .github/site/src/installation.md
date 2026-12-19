@@ -11,9 +11,9 @@ curl --proto '=https' --tlsv1.2 -sSf https://semplico.github.io/goral/download.s
 </summary>
 
 ```sh
-wget https://github.com/semplico/goral/releases/download/0.1.20/goral-0.1.20-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf goral-0.1.20-x86_64-unknown-linux-gnu.tar.gz
-cd goral-0.1.20-x86_64-unknown-linux-gnu/
+wget https://github.com/semplico/goral/releases/download/0.1.21/goral-0.1.21-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf goral-0.1.21-x86_64-unknown-linux-gnu.tar.gz
+cd goral-0.1.21-x86_64-unknown-linux-gnu/
 shasum -a 256 -c sha256_checksum.txt 
 ```
 </details>
@@ -79,5 +79,29 @@ process_names = ["goral", "mybackend"]
 spreadsheet_id = "<spreadsheet_id_5>"
 port = 50000
 ```
+
+## Check the configuration
+
+You can check the configuration before running Goral (or before restarting it after a change):
+
+```sh
+goral check -c config.toml --id myhost
+```
+
+It prints a line per check and reports:
+* errors in the configuration file and in the overriding `GORAL__` environment variables
+* a service account file which is missing, unreadable or has an invalid key
+* a host identifier which is too long (if the optional `--id` is provided)
+* a warning if [truncation limits](./services.md#storage-quota) of a spreadsheet sum up to more than 100%
+
+The exit code is `0` if there are no errors (warnings are allowed), so the command can be used in deployment scripts.
+
+No network is used by default. With the `--online` flag Goral also logs in to Google and checks that every configured spreadsheet can be read:
+
+```sh
+goral check -c config.toml --id myhost --online
+```
+
+Nothing is written to spreadsheets or sent to messengers. So the command doesn't check that the service account is allowed to edit spreadsheets, that messenger tokens and chat ids are correct, or that healthcheck and metrics endpoints are reachable.
 
 See also [Services](./services.md) and [Recommended deployment](./recommended-deployment.md).

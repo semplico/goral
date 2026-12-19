@@ -1,3 +1,6 @@
+* 0.1.21
+    * `goral check` subcommand to check the configuration without starting Goral
+
 * 0.1.20
     * bugfix of the truncation algorithm for sheets with few existing rows
     * bugfix: KV rows are not duplicated by a client retry if fetching sheets fails

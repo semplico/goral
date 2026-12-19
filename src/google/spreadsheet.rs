@@ -5,19 +5,17 @@ use crate::google::{StorageError, Table, TableId};
 use crate::http::HyperConnector;
 use crate::notifications::Sender;
 use chrono::Utc;
-use google_sheets4::api::{
-    BatchUpdateSpreadsheetRequest, BatchUpdateSpreadsheetResponse, Request, Spreadsheet,
-};
-use google_sheets4::yup_oauth2;
-use google_sheets4::{Error as SheetsError, hyper};
 #[cfg(not(test))]
-use google_sheets4::{
-    api::{
-        BatchGetValuesByDataFilterRequest, DataFilter, DeveloperMetadataLookup,
-        GetSpreadsheetByDataFilterRequest, GridRange, Sheets,
-    },
-    yup_oauth2::authenticator::Authenticator,
+use google_sheets4::api::{
+    BatchGetValuesByDataFilterRequest, DataFilter, DeveloperMetadataLookup,
+    GetSpreadsheetByDataFilterRequest, GridRange,
 };
+use google_sheets4::api::{
+    BatchUpdateSpreadsheetRequest, BatchUpdateSpreadsheetResponse, Request, Scope, Sheets,
+    Spreadsheet,
+};
+use google_sheets4::yup_oauth2::{self, authenticator::Authenticator};
+use google_sheets4::{Error as SheetsError, hyper};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -35,24 +33,89 @@ type SheetResponse<T = BatchUpdateSpreadsheetResponse> = Result<
     Box<SheetsError>,
 >;
 
-pub async fn get_google_auth(
+pub async fn try_google_auth(
     service_account_credentials_path: &str,
-) -> (
-    String,
-    yup_oauth2::authenticator::Authenticator<HyperConnector>,
-) {
+) -> Result<(String, Authenticator<HyperConnector>), String> {
     let key = yup_oauth2::read_service_account_key(service_account_credentials_path)
         .await
-        .expect("failed to read service account credentials file");
-    (
-        key.project_id
-            .clone()
-            .expect("assert: service account has project id"),
-        yup_oauth2::ServiceAccountAuthenticator::builder(key)
-            .build()
-            .await
-            .expect("failed to create Google API authenticator"),
+        .map_err(|e| {
+            format!(
+                "failed to read service account credentials file `{service_account_credentials_path}`: {e}"
+            )
+        })?;
+    let project_id = key.project_id.clone().ok_or_else(|| {
+        format!(
+            "service account credentials file `{service_account_credentials_path}` has no `project_id`"
+        )
+    })?;
+    let auth = yup_oauth2::ServiceAccountAuthenticator::builder(key)
+        .build()
+        .await
+        .map_err(|e| format!("failed to create Google API authenticator: {e}"))?;
+    Ok((project_id, auth))
+}
+
+pub async fn get_google_auth(
+    service_account_credentials_path: &str,
+) -> (String, Authenticator<HyperConnector>) {
+    try_google_auth(service_account_credentials_path)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+pub fn sheets_hub(authenticator: Authenticator<HyperConnector>) -> Sheets<HyperConnector> {
+    Sheets::new(
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(
+            hyper_rustls::HttpsConnectorBuilder::new()
+                .with_provider_and_native_roots(crate::http::crypto_provider())
+                .expect("assert: can build sheets client with native root certs")
+                .https_only()
+                .enable_http1()
+                .build(),
+        ),
+        authenticator,
     )
+}
+
+/// Checks that a spreadsheet can be read. Unlike `SpreadsheetAPI` neither panics nor notifies.
+pub async fn check_access(
+    hub: &Sheets<HyperConnector>,
+    spreadsheet_id: &str,
+) -> Result<(), String> {
+    hub.spreadsheets()
+        .get(spreadsheet_id)
+        .param("fields", "spreadsheetId")
+        .add_scope(Scope::Spreadsheet)
+        .doit()
+        .await
+        .map(|_| ())
+        .map_err(|e| explain_access_error(&e))
+}
+
+fn explain_access_error(error: &SheetsError) -> String {
+    match error {
+        SheetsError::MissingToken(e) => format!(
+            "cannot log in to Google: {e}. Check that the service account key is not revoked and the system time is correct (now it is `{}`)",
+            Utc::now()
+        ),
+        SheetsError::BadRequest(v) => {
+            let error = &v["error"];
+            let message = error["message"]
+                .as_str()
+                .map_or_else(|| v.to_string(), ToString::to_string);
+            let hint = match error["code"].as_u64() {
+                Some(403) => {
+                    ". Check that the spreadsheet is shared with `client_email` of the service account as an `Editor` and Google Sheets API is enabled for the project"
+                }
+                Some(404) => ". Check `spreadsheet_id`",
+                _ => "",
+            };
+            format!("{}{hint}", message.trim_end_matches('.'))
+        }
+        SheetsError::Failure(response) => format!("Google responded with {}", response.status()),
+        SheetsError::HttpError(e) => format!("cannot connect to Google: {e:?}"),
+        e => e.to_string().trim_end().to_string(),
+    }
 }
 
 async fn handle_error<T>(
@@ -134,18 +197,7 @@ pub struct SpreadsheetAPI {
 impl SpreadsheetAPI {
     #[cfg(not(test))]
     pub fn new(authenticator: Authenticator<HyperConnector>, send_notification: Sender) -> Self {
-        let hub = Sheets::new(
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                .build(
-                    hyper_rustls::HttpsConnectorBuilder::new()
-                        .with_provider_and_native_roots(crate::http::crypto_provider())
-                        .expect("assert: can build sheets client with native root certs")
-                        .https_only()
-                        .enable_http1()
-                        .build(),
-                ),
-            authenticator,
-        );
+        let hub = sheets_hub(authenticator);
         Self {
             hub,
             send_notification,
@@ -861,5 +913,23 @@ pub mod tests {
                 },
             ))
         }
+    }
+
+    #[test]
+    fn access_errors_are_explained() {
+        let bad_request = |code: u16, message: &str| {
+            explain_access_error(&SheetsError::BadRequest(
+                serde_json::json!({"error": {"code": code, "message": message}}),
+            ))
+        };
+        let text = bad_request(403, "The caller does not have permission");
+        assert!(text.starts_with("The caller does not have permission. "));
+        assert!(text.contains("client_email"));
+        assert!(bad_request(404, "Requested entity was not found.").contains("`spreadsheet_id`"));
+        assert_eq!(bad_request(500, "Internal error"), "Internal error");
+        assert!(
+            explain_access_error(&SheetsError::MissingToken("invalid_grant".into()))
+                .contains("invalid_grant")
+        );
     }
 }

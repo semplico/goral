@@ -4,6 +4,7 @@
 #![deny(clippy::cast_possible_wrap)]
 #![deny(clippy::cast_precision_loss)]
 #![deny(clippy::cast_sign_loss)]
+pub mod check;
 pub mod configuration;
 pub mod google;
 pub mod http;

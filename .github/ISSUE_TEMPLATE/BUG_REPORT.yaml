@@ -80,6 +80,7 @@ body:
       label: Which version of Goral do you run (`goral --version`)?
       multiple: false
       options:
+        - 0.1.21
         - 0.1.20
         - 0.1.19
         - 0.1.18
