@@ -11,9 +11,9 @@ curl --proto '=https' --tlsv1.2 -sSf https://semplico.github.io/goral/download.s
 </summary>
 
 ```sh
-wget https://github.com/semplico/goral/releases/download/0.1.21/goral-0.1.21-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf goral-0.1.21-x86_64-unknown-linux-gnu.tar.gz
-cd goral-0.1.21-x86_64-unknown-linux-gnu/
+wget https://github.com/semplico/goral/releases/download/0.1.22/goral-0.1.22-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf goral-0.1.22-x86_64-unknown-linux-gnu.tar.gz
+cd goral-0.1.22-x86_64-unknown-linux-gnu/
 shasum -a 256 -c sha256_checksum.txt 
 ```
 </details>

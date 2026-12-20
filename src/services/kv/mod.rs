@@ -373,7 +373,6 @@ impl Service for KvService {
             tokio::select! {
                 result = shutdown.recv() => {
                     is_shutdown.store(true, Ordering::Release);
-                    data_receiver.close(); // stop tasks
                     let graceful_shutdown_timeout = match result {
                         Err(_) => panic!("assert: shutdown signal sender should be dropped after all service listeners"),
                         Ok(graceful_shutdown_timeout) => graceful_shutdown_timeout,
@@ -384,7 +383,8 @@ impl Service for KvService {
                             tracing::error!("{} service has badly shutdowned. Some data is lost.", self.name());
                         },
                         _ = async {
-                            // drain remaining messages
+                            // drain remaining messages: the queue ends when the server has stopped
+                            // and every open connection has got its answer
                             while let Some(append_request) = data_receiver.recv().await {
                                 let AppendRequest{datarows, reply_to} = append_request;
                                 let mut data = Data::Many(datarows);
@@ -434,7 +434,11 @@ mod tests {
     use crate::notifications::Sender;
     use crate::tests::TEST_HOST_ID;
     use serde_json::json;
+    use std::io::Read;
     use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
     use tokio::sync::{broadcast, mpsc};
 
     #[tokio::test]
@@ -550,6 +554,149 @@ mod tests {
             1 + 1, // one row for data and one row for headers
             "sheet contains all data from the request"
         );
+    }
+
+    /// Runs the service on `port`. Every Google response takes `google_millis`.
+    async fn start_kv_service(
+        port: u16,
+        google_millis: u64,
+    ) -> (broadcast::Sender<u16>, Arc<Storage>, JoinHandle<()>) {
+        let (send_notification, mut rx) = mpsc::channel(10);
+        tokio::task::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                println!("message {msg:?}");
+            }
+        });
+        let send_notification = Sender::new(send_notification, KV_SERVICE_NAME);
+        let sheets_api = SpreadsheetAPI::new(
+            send_notification.clone(),
+            TestState::new(vec![], None, Some(google_millis)),
+        );
+        let storage = Arc::new(Storage::new(TEST_HOST_ID.to_string(), sheets_api));
+        let log = AppendableLog::new(
+            storage.clone(),
+            "spreadsheet1".to_string(),
+            KV_SERVICE_NAME.to_string(),
+            Some(send_notification.clone()),
+            100.0,
+        );
+        let config: Kv = build_config(&format!("spreadsheet_id = \"123\"\nport = {port}"))
+            .expect("should be able to build minimum configuration");
+        let shared = Shared::new(send_notification);
+        let (shutdown, rx) = broadcast::channel(1);
+        let service = tokio::spawn(async move {
+            KvService::new(shared, config).run(log, rx).await;
+        });
+        (shutdown, storage, service)
+    }
+
+    /// Connects (waiting for the server to start) and returns the connection
+    /// with a raw request, split into its head and its body.
+    async fn raw_request(port: u16) -> (TcpStream, String, String) {
+        let body = json!({"rows": [{
+            "log_name": "feedback",
+            "datetime": "2023-12-09T09:50:46.136945094Z",
+            "data": [("id", "a")]
+        }]})
+        .to_string();
+        let head = format!(
+            "POST /api/kv HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let connection = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(connection) = TcpStream::connect(("127.0.0.1", port)).await {
+                    return connection;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("test assert: kv server should start");
+        (connection, head, body)
+    }
+
+    async fn assert_saved_once(storage: &Arc<Storage>) {
+        let sheets = storage
+            .tables_for_service("spreadsheet1", KV_SERVICE_NAME)
+            .await
+            .unwrap();
+        let sheet = sheets
+            .iter()
+            .find(|s| s.name().contains("feedback"))
+            .expect("test assert: sheet should be created");
+        assert_eq!(sheet.rows_count(), 1 + 1, "header and one row");
+    }
+
+    #[tokio::test]
+    async fn kv_request_being_saved_is_answered_at_shutdown() {
+        let (shutdown, storage, service) = start_kv_service(49153, 300).await;
+        let (mut connection, head, body) = raw_request(49153).await;
+        connection
+            .write_all(format!("{head}{body}").as_bytes())
+            .await
+            .unwrap();
+        // saving takes at least two requests to Google, 600 ms
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        shutdown.send(5).unwrap();
+        let started = Instant::now();
+        // like the process, the connection must not outlive the service
+        service.await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+
+        let mut answer = vec![0; 12];
+        let read = connection
+            .into_std()
+            .unwrap()
+            .read(&mut answer)
+            .unwrap_or(0);
+        assert_eq!(
+            String::from_utf8_lossy(&answer[..read]),
+            "HTTP/1.1 200",
+            "client should get the answer before the service ends"
+        );
+        assert_saved_once(&storage).await;
+    }
+
+    #[tokio::test]
+    async fn kv_request_being_read_is_answered_at_shutdown() {
+        let (shutdown, storage, service) = start_kv_service(49154, 10).await;
+        let (mut connection, head, body) = raw_request(49154).await;
+        let (first, rest) = body.split_at(10);
+        connection
+            .write_all(format!("{head}{first}").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        shutdown.send(5).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        connection.write_all(rest.as_bytes()).await.unwrap();
+        service.await.unwrap();
+
+        let mut answer = vec![0; 12];
+        let read = connection
+            .into_std()
+            .unwrap()
+            .read(&mut answer)
+            .unwrap_or(0);
+        assert_eq!(String::from_utf8_lossy(&answer[..read]), "HTTP/1.1 200");
+        assert_saved_once(&storage).await;
+    }
+
+    #[tokio::test]
+    async fn kv_unfinished_request_does_not_hold_up_shutdown() {
+        let (shutdown, _storage, service) = start_kv_service(49155, 10).await;
+        let (mut connection, head, _body) = raw_request(49155).await;
+        connection.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        shutdown.send(1).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), service)
+            .await
+            .expect("service should end with the graceful timeout")
+            .unwrap();
     }
 
     #[test]
