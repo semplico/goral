@@ -1,3 +1,6 @@
+* 0.1.22
+    * bugfix: KV requests in progress at shutdown get their answer, so a client doesn't send saved rows again
+
 * 0.1.21
     * `goral check` subcommand to check the configuration without starting Goral
 

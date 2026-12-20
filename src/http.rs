@@ -250,17 +250,18 @@ where
                 );
                 pin!(conn);
 
-                tokio::select! {
+                let res = tokio::select! {
                     _ = shutdown.recv() => {
                         conn.as_mut().graceful_shutdown();
+                        // without it the client gets no answer to a request in progress and sends it again
+                        conn.as_mut().await
                     }
-                    res = conn.as_mut() => {
-                        if let Err(e) = res {
-                            let msg = format!("error serving connection by {name} server {e:?}");
-                            tracing::error!("{}", msg);
-                            send_notification_clone_clone.error(msg.to_string()).await;
-                        }
-                    }
+                    res = conn.as_mut() => res,
+                };
+                if let Err(e) = res {
+                    let msg = format!("error serving connection by {name} server {e:?}");
+                    tracing::error!("{}", msg);
+                    send_notification_clone_clone.error(msg.to_string()).await;
                 }
             });
         }
