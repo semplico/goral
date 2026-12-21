@@ -9,11 +9,14 @@ use crate::google::Storage;
 use crate::google::datavalue::{Datarow, Datavalue};
 use crate::messenger::configuration::MessengerConfig;
 use crate::notifications::{Notification, Sender};
-use crate::rules::{Action, Rule, RuleCondition, RuleOutput, Triggered};
+use crate::rules::{
+    Action, Rule, RuleApplicant, RuleCondition, Triggered, apply_rules, retain_firing,
+};
 use crate::storage::AppendableLog;
 use crate::{BoxedMessenger, Shared, jitter_duration};
 use async_trait::async_trait;
 use futures::future::try_join_all;
+use std::collections::HashSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -96,56 +99,46 @@ fn process_rules(
     else {
         panic!("assert: rules are provided at service initialization as a first message");
     };
+    let mut firing = HashSet::new();
     while let Some(payload) = input_rx.blocking_recv() {
         match payload {
             RulePayload::Rules(updated_rules) => {
                 rules = updated_rules;
+                retain_firing(&rules, &mut firing);
                 continue;
             }
             RulePayload::Data(data) => {
-                for row in data.iterator() {
-                    let applicant = row.into();
-                    for rule in &rules {
-                        match rule.apply(&applicant) {
-                            RuleOutput::SkipFurtherRules => {
-                                break;
-                            }
-                            RuleOutput::Process(Some(triggered)) => {
-                                match output_tx.try_send(triggered) {
-                                    Err(TrySendError::Full(triggered)) => {
-                                        let msg = format!(
-                                            "rules output messages queue is full for service {service_name}"
-                                        );
-                                        tracing::error!(
-                                            "{}. Cannot send rules application output: {:#?}",
-                                            msg,
-                                            triggered
-                                        );
-                                        send_notification.try_error(msg);
-                                    }
-                                    Err(TrySendError::Closed(triggered)) => {
-                                        if is_shutdown.load(Ordering::Relaxed) {
-                                            return;
-                                        }
-                                        let msg = format!(
-                                            "rules output messages queue has been unexpectedly closed for service {service_name}"
-                                        );
-                                        tracing::error!(
-                                            "{}: cannot send rules application output: {:#?}",
-                                            msg,
-                                            triggered
-                                        );
-                                        panic!(
-                                            "assert: rules output messages queue shouldn't be closed before shutdown signal"
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            _ => {
-                                continue;
-                            }
+                let applicants = data.iterator().map(RuleApplicant::from);
+                for triggered in apply_rules(&rules, applicants, &mut firing) {
+                    match output_tx.try_send(triggered) {
+                        Err(TrySendError::Full(triggered)) => {
+                            let msg = format!(
+                                "rules output messages queue is full for service {service_name}"
+                            );
+                            tracing::error!(
+                                "{}. Cannot send rules application output: {:#?}",
+                                msg,
+                                triggered
+                            );
+                            send_notification.try_error(msg);
                         }
+                        Err(TrySendError::Closed(triggered)) => {
+                            if is_shutdown.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let msg = format!(
+                                "rules output messages queue has been unexpectedly closed for service {service_name}"
+                            );
+                            tracing::error!(
+                                "{}: cannot send rules application output: {:#?}",
+                                msg,
+                                triggered
+                            );
+                            panic!(
+                                "assert: rules output messages queue shouldn't be closed before shutdown signal"
+                            );
+                        }
+                        Ok(()) => {}
                     }
                 }
             }
@@ -176,9 +169,12 @@ async fn rules_notifications(
             triggered.message,
             storage.table_row_url(&spreadsheet_id, triggered.sheet_id, triggered.row)
         );
-        messenger.send(Notification::new(message, level)).await;
+        messenger.send_nonblock(Notification::new(message, level));
     }
 }
+
+// A messenger request has no timeout of its own: one that hangs would hold every notification behind it.
+const MESSENGER_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn messenger_queue(
     messenger: Arc<BoxedMessenger>,
@@ -187,14 +183,16 @@ async fn messenger_queue(
     mut rx: mpsc::Receiver<Notification>,
     host_id: String,
     service: &'static str,
+    delivery_timeout: Duration,
 ) {
     while let Some(notification) = rx.recv().await {
         let Notification { message, level } = notification;
-        if messenger
-            .send_by_level(&messenger_config, &format!("*{host_id}*: {message}"), level)
-            .await
-            .is_err()
-        {
+        let text = format!("*{host_id}*: {message}");
+        let delivery = messenger.send_by_level(&messenger_config, &text, level);
+        if !matches!(
+            tokio::time::timeout(delivery_timeout, delivery).await,
+            Ok(Ok(()))
+        ) {
             tracing::error!(
                 "failed to send notification via configured messenger: `{:?}` for service {}",
                 messenger_config,
@@ -292,9 +290,7 @@ pub trait Service: Send + Sync {
 
     async fn send_error(&self, message: String) {
         if let Some(messenger) = self.messenger() {
-            messenger
-                .send(Notification::new(message, Level::ERROR))
-                .await;
+            messenger.send_nonblock(Notification::new(message, Level::ERROR));
         } else {
             tracing::error!(
                 "Messenger is not configured for {}. Error: {}",
@@ -501,6 +497,7 @@ pub trait Service: Send + Sync {
                     message_rx,
                     host_id,
                     service,
+                    MESSENGER_DELIVERY_TIMEOUT,
                 )
                 .await
             }));
@@ -772,5 +769,93 @@ mod tests {
             data_counter.load(Ordering::SeqCst), // one row for header row
             "`log_name1` contains all data generated by the service"
         );
+    }
+
+    // Delivers every message except those containing "hang": those never get an answer, like a messenger request without a reply.
+    struct HangingMessenger {
+        delivered: Arc<AtomicUsize>,
+    }
+
+    impl HangingMessenger {
+        async fn deliver(&self, markdown: &str) -> anyhow::Result<()> {
+            if markdown.contains("hang") {
+                std::future::pending::<()>().await;
+            }
+            self.delivered.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl crate::messenger::Messenger for HangingMessenger {
+        async fn send_info(&self, _: &MessengerConfig, markdown: &str) -> anyhow::Result<()> {
+            self.deliver(markdown).await
+        }
+        async fn send_warning(&self, _: &MessengerConfig, markdown: &str) -> anyhow::Result<()> {
+            self.deliver(markdown).await
+        }
+        async fn send_error(&self, _: &MessengerConfig, markdown: &str) -> anyhow::Result<()> {
+            self.deliver(markdown).await
+        }
+    }
+
+    #[tokio::test]
+    async fn hanging_delivery_does_not_hold_the_queue() {
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let messenger: Arc<BoxedMessenger> = Arc::new(Box::new(HangingMessenger {
+            delivered: delivered.clone(),
+        }));
+        let config = MessengerConfig {
+            implementation: None,
+            url: url::Url::parse("https://messenger.example/send")
+                .expect("test assert: static url"),
+            send_rules_update_error: false,
+            send_google_append_error: false,
+        };
+        let (general_tx, mut general_rx) = mpsc::channel(10);
+        let (tx, rx) = mpsc::channel(10);
+        tokio::spawn(messenger_queue(
+            messenger,
+            config,
+            Sender::new(general_tx, GENERAL_SERVICE_NAME),
+            rx,
+            TEST_HOST_ID.to_string(),
+            "test",
+            Duration::from_millis(50),
+        ));
+        let sender = Sender::new(tx, "test");
+        sender.try_warn("hang".to_string());
+        sender.try_warn("next".to_string());
+
+        let failure = tokio::time::timeout(Duration::from_secs(2), general_rx.recv())
+            .await
+            .expect("test assert: the hanging delivery is reported as failed")
+            .expect("test assert: general channel is open");
+        assert!(
+            failure
+                .message
+                .contains("Sending via configured messenger failed")
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while delivered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("test assert: the message after the hanging one is delivered");
+    }
+
+    #[tokio::test]
+    async fn full_notification_queue_does_not_block_the_sender() {
+        // Nobody reads this queue, as when its messenger can't deliver.
+        let (tx, _rx) = mpsc::channel(1);
+        let sender = Sender::new(tx, "test");
+        sender.try_error("fills the queue".to_string());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sender.fatal("dropped, the queue is full".to_string()),
+        )
+        .await
+        .expect("test assert: a full queue doesn't block the sender");
     }
 }

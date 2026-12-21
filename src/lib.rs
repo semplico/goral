@@ -261,7 +261,7 @@ pub async fn welcome(
     let msg = format!(
         "{APP_NAME} `v{version}` has started with [api usage page](https://console.cloud.google.com/apis/dashboard?project={project_id}&show=all) and [api quota page](https://console.cloud.google.com/iam-admin/quotas?project={project_id}) at `{sys}`",
     );
-    send_notification.info(msg).await;
+    send_notification.try_info(msg);
     if let Err(truncation_check) = truncation_check {
         tracing::warn!("{}", truncation_check);
         send_notification.try_warn(truncation_check);

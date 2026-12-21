@@ -52,7 +52,7 @@ async fn release_check(send_notification: Sender) {
                                  if you like `{APP_NAME}`, consider giving a star to the [repo](https://github.com/semplico/goral); \
                                  thank you😊"
                             );
-                            send_notification.info(msg).await;
+                            send_notification.try_info(msg);
                         }
                     },
                     Err(e) => {

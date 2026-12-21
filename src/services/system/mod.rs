@@ -216,7 +216,7 @@ impl SystemService {
                         Err(e) => {
                             let msg = format!("error checking ssh version `{e}`");
                             tracing::error!("{}", msg);
-                            messenger.error(msg).await;
+                            messenger.try_error(msg);
                             continue;
                         }
                     };
@@ -225,7 +225,7 @@ impl SystemService {
                         Err(e) => {
                             let msg = format!("error sending ssh versions request `{e}`");
                             tracing::error!("{}", msg);
-                            messenger.error(msg).await;
+                            messenger.try_error(msg);
                             continue;
                         }
                     };
@@ -243,14 +243,14 @@ impl SystemService {
                         Ok(Ok(Some(ssh::OutdatedSsh { installed, published }))) => {
                             let msg = format!("openssh version `{installed}` is [outdated](https://launchpad.net/ubuntu/{codename}/+source/openssh), the latest security update is `{published}`, update with `sudo apt update && sudo apt install openssh-server`, you may also need to update packages repository sources");
                             tracing::warn!("{}", msg);
-                            messenger.warn(msg).await;
+                            messenger.try_warn(msg);
                         },
                         Ok(Ok(None)) => continue,
 
                         Ok(Err(message)) => {
                             let msg = format!("error fetching ssh version update `{message}`");
                             tracing::error!("{}", msg);
-                            send_notification.error(msg).await;
+                            send_notification.try_error(msg);
                         }
                         Err(e) => {
                             if is_shutdown.load(Ordering::Relaxed) {
@@ -278,7 +278,7 @@ impl SystemService {
                         Ok(Ok(false)) => {
                             let msg = "the system seems to be [no longer supported](https://wiki.ubuntu.com/Releases)".to_string();
                             tracing::warn!("{}", msg);
-                            messenger.warn(msg).await;
+                            messenger.try_warn(msg);
                         },
                         Ok(Ok(true)) => continue,
 

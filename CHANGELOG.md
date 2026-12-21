@@ -1,3 +1,8 @@
+* 0.1.23
+    * rules with `<` and `>` conditions notify once when their condition starts to hold and once ("resolved") when it stops, instead of on every scrape (a lasting state such as a full disk flooded the messenger and hit its rate limit)
+    * bugfix: Telegram refused most messages: text is now escaped for MarkdownV2, and a message whose markup Telegram still refuses is sent again as plain text
+    * bugfix: a messenger that doesn't answer stalled the services: notifications no longer wait for a full queue, and a delivery is given up after 10 seconds (the system service stopped collecting, with `sysinfo request timeout` on every scrape)
+
 * 0.1.22
     * bugfix: KV requests in progress at shutdown get their answer, so a client doesn't send saved rows again
 
