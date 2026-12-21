@@ -6,7 +6,9 @@ use crate::messenger::configuration::MessengerConfig;
 use crate::notifications::{MessengerApi, Notification, Sender};
 use crate::rules::RULES_LOG_NAME;
 use crate::services::kv::configuration::Kv;
-use crate::services::{Data, Service, messenger_queue, rules_notifications};
+use crate::services::{
+    Data, MESSENGER_DELIVERY_TIMEOUT, Service, messenger_queue, rules_notifications,
+};
 use crate::storage::AppendableLog;
 use crate::{Shared, capture_datetime};
 use async_trait::async_trait;
@@ -350,6 +352,7 @@ impl Service for KvService {
                     message_rx,
                     host_id,
                     service,
+                    MESSENGER_DELIVERY_TIMEOUT,
                 )
                 .await
             }));

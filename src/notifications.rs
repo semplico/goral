@@ -28,15 +28,8 @@ impl Sender {
         Self { tx, service }
     }
 
-    pub async fn send(&self, notification: Notification) {
-        if self.tx.send(notification).await.is_err() {
-            panic!(
-                "failed to send notification - `{}` service doesn't accept notifications",
-                self.service
-            );
-        }
-    }
-
+    // Never waits for room in the queue: a messenger that can't deliver (rate limit, hanging request) must not stall the caller,
+    // which may be a scrape loop. A full queue drops the notification with an error in the log.
     pub fn send_nonblock(&self, notification: Notification) {
         match self.tx.try_send(notification) {
             Err(TrySendError::Closed(_)) => {
@@ -56,29 +49,14 @@ impl Sender {
         }
     }
 
-    pub async fn info(&self, message: String) {
-        let notification = Notification::new(message, Level::INFO);
-        self.send(notification).await
-    }
-
     pub fn try_info(&self, message: String) {
         let notification = Notification::new(message, Level::INFO);
         self.send_nonblock(notification)
     }
 
-    pub async fn warn(&self, message: String) {
-        let notification = Notification::new(message, Level::WARN);
-        self.send(notification).await
-    }
-
     pub fn try_warn(&self, message: String) {
         let notification = Notification::new(message, Level::WARN);
         self.send_nonblock(notification)
-    }
-
-    pub async fn error(&self, message: String) {
-        let notification = Notification::new(message, Level::ERROR);
-        self.send(notification).await
     }
 
     pub fn try_error(&self, message: String) {
@@ -88,7 +66,7 @@ impl Sender {
 
     pub async fn fatal(&self, message: String) {
         let notification = Notification::new(message, Level::ERROR);
-        self.send(notification).await;
+        self.send_nonblock(notification);
         // for fatal errors we need some time to send error
         // It is more important to notify user via messenger than to
         // restart quickly because restart doesn't help for recovery

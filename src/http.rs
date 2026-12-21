@@ -227,7 +227,7 @@ where
                         Err(e) => {
                             let msg = format!("{name} server cannot accept a connection `{e}`");
                             tracing::error!("{}", msg);
-                            send_notification_clone.error(msg).await;
+                            send_notification_clone.try_error(msg);
                             continue;
                         }
                     }
@@ -261,7 +261,7 @@ where
                 if let Err(e) = res {
                     let msg = format!("error serving connection by {name} server {e:?}");
                     tracing::error!("{}", msg);
-                    send_notification_clone_clone.error(msg.to_string()).await;
+                    send_notification_clone_clone.try_error(msg.to_string());
                 }
             });
         }

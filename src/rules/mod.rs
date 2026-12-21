@@ -3,7 +3,7 @@ use crate::google::{TableId, sheet::Dropdown};
 use crate::notifications::{Notification, Sender};
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use tracing::Level;
 
@@ -239,6 +239,11 @@ impl Rule {
         })
     }
 
+    /// The row has the rule's log name and key, so the rule's condition is checked against it.
+    fn is_evaluated(&self, candidate: &RuleApplicant) -> bool {
+        candidate.log_name == self.log_name && candidate.data.contains_key(&self.key)
+    }
+
     pub fn apply(&self, candidate: &RuleApplicant) -> RuleOutput {
         use RuleCondition::*;
 
@@ -357,6 +362,73 @@ impl From<Rule> for Datarow {
             ],
         )
     }
+}
+
+// sheet id and row of a datarow
+type RowLocation = (TableId, u32);
+
+/// Applies the rules to one batch of rows (the data of one scrape) and returns the notifications to send.
+///
+/// Rules with `<` or `>` describe a state that lasts (disk usage above 90%): they notify once when it begins and once, as info, when it
+/// ends. `firing` keeps which of them fired in their last batch: a batch is compared with it only for the rules it evaluates (it has their
+/// log name and key). Rules with the other conditions match events (a log line, an ssh login): every match is sent.
+pub fn apply_rules(
+    rules: &[Rule],
+    applicants: impl IntoIterator<Item = RuleApplicant>,
+    firing: &mut HashSet<String>,
+) -> Vec<Triggered> {
+    let mut notifications = vec![];
+    // per threshold rule evaluated in this batch (by its text): its first trigger, else the row where it was last evaluated
+    let mut batch: Vec<(String, Result<Triggered, RowLocation>)> = vec![];
+    for applicant in applicants {
+        for rule in rules {
+            let output = rule.apply(&applicant);
+            let is_threshold =
+                matches!(rule.condition, RuleCondition::Less | RuleCondition::Greater)
+                    && rule.action != Action::SkipFurtherRules
+                    && rule.is_evaluated(&applicant);
+            match output {
+                RuleOutput::SkipFurtherRules => break,
+                RuleOutput::Process(triggered) if is_threshold => {
+                    let key = rule.to_string();
+                    let outcome = triggered.ok_or((applicant.sheet_id, applicant.row));
+                    match batch.iter_mut().find(|(k, _)| *k == key) {
+                        None => batch.push((key, outcome)),
+                        Some((_, seen @ Err(_))) => *seen = outcome,
+                        Some((_, Ok(_))) => {}
+                    }
+                }
+                RuleOutput::Process(Some(triggered)) => notifications.push(triggered),
+                RuleOutput::Process(None) => {}
+            }
+        }
+    }
+    for (key, outcome) in batch {
+        match outcome {
+            Ok(triggered) => {
+                if firing.insert(key) {
+                    notifications.push(triggered);
+                }
+            }
+            Err((sheet_id, row)) => {
+                if firing.remove(&key) {
+                    notifications.push(Triggered {
+                        message: format!("{key} resolved"),
+                        action: Action::Info,
+                        sheet_id,
+                        row,
+                    });
+                }
+            }
+        }
+    }
+    notifications
+}
+
+/// After a rules update: forget the state of the rules that are gone.
+pub fn retain_firing(rules: &[Rule], firing: &mut HashSet<String>) {
+    let current: HashSet<String> = rules.iter().map(ToString::to_string).collect();
+    firing.retain(|key| current.contains(key));
 }
 
 #[derive(Debug)]
@@ -1087,5 +1159,123 @@ mod tests {
             }
             _ => panic!("test assert: rule should trigger"),
         };
+    }
+
+    fn applicant(log_name: &str, key: &str, value: Datavalue, row: u32) -> RuleApplicant {
+        RuleApplicant {
+            log_name: log_name.to_string(),
+            data: HashMap::from([(key.to_string(), value)]),
+            sheet_id: 1,
+            row,
+        }
+    }
+
+    fn disk_rule() -> Rule {
+        Rule {
+            log_name: "/".to_string(),
+            key: "disk_use".to_string(),
+            condition: RuleCondition::Greater,
+            value: Datavalue::Number(0.9),
+            action: Action::Warn,
+        }
+    }
+
+    #[test]
+    fn threshold_rule_notifies_when_it_starts_and_when_it_ends() {
+        let rules = [disk_rule()];
+        let mut firing = HashSet::new();
+        let above = |row| applicant("/", "disk_use", Datavalue::Number(0.98), row);
+
+        let first = apply_rules(&rules, [above(2)], &mut firing);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first.first().map(|t| t.action.clone()), Some(Action::Warn));
+        assert_eq!(first.first().map(|t| t.row), Some(2));
+
+        assert!(apply_rules(&rules, [above(3)], &mut firing).is_empty());
+        assert!(
+            apply_rules(
+                &rules,
+                [applicant("other", "disk_use", Datavalue::Number(0.1), 4)],
+                &mut firing
+            )
+            .is_empty(),
+            "a batch without the rule's log name keeps the state"
+        );
+
+        let resolved = apply_rules(
+            &rules,
+            [applicant("/", "disk_use", Datavalue::Number(0.5), 5)],
+            &mut firing,
+        );
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            resolved.first().map(|t| t.action.clone()),
+            Some(Action::Info)
+        );
+        assert_eq!(
+            resolved.first().map(|t| t.message.as_str()),
+            Some("Rule `if /:disk_use value > 0.9 then warn` resolved")
+        );
+        assert!(
+            apply_rules(
+                &rules,
+                [applicant("/", "disk_use", Datavalue::Number(0.5), 6)],
+                &mut firing
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn threshold_rule_fires_once_per_batch_of_many_rows() {
+        let rules = [disk_rule()];
+        let mut firing = HashSet::new();
+        let batch = [
+            applicant("/", "disk_use", Datavalue::Number(0.5), 2),
+            applicant("/", "disk_use", Datavalue::Number(0.95), 3),
+            applicant("/", "disk_use", Datavalue::Number(0.97), 4),
+        ];
+        let triggered = apply_rules(&rules, batch, &mut firing);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(triggered.first().map(|t| t.row), Some(3));
+    }
+
+    #[test]
+    fn event_rule_notifies_every_match() {
+        let rules = [Rule {
+            log_name: "ssh".to_string(),
+            key: "status".to_string(),
+            condition: RuleCondition::Is,
+            value: Datavalue::Text("connected".to_string()),
+            action: Action::Warn,
+        }];
+        let mut firing = HashSet::new();
+        let login = |row| {
+            applicant(
+                "ssh",
+                "status",
+                Datavalue::Text("connected".to_string()),
+                row,
+            )
+        };
+        assert_eq!(apply_rules(&rules, [login(2)], &mut firing).len(), 1);
+        assert_eq!(
+            apply_rules(&rules, [login(3), login(4)], &mut firing).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn rules_update_forgets_removed_rules() {
+        let mut firing = HashSet::new();
+        apply_rules(
+            &[disk_rule()],
+            [applicant("/", "disk_use", Datavalue::Number(0.98), 2)],
+            &mut firing,
+        );
+        retain_firing(&[disk_rule()], &mut firing);
+        assert_eq!(firing.len(), 1);
+        retain_firing(&[], &mut firing);
+        assert!(firing.is_empty());
     }
 }
